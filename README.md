@@ -51,12 +51,28 @@ root or making it world-writable.
 | `SPOTISYNC_MUSIC_DIR` | `/music` | Read-write music folder bind mount |
 | Local timezone | `/etc/localtime` | Read-only host `/etc/localtime` |
 
-SQLite state, settings, sync records, and saved authentication live under `/data`.
+SQLite state, settings, and sync records live under `/data`. Saved Spotify login
+credentials live in `/music/.spotisync-credentials.json`, directly in the host's
+music folder, not the named volume or container image. Local runs use the same
+hidden filename under `SPOTISYNC_MUSIC_DIR` (default `~/Music`).
+
+This file contains reusable librespot/Login5 login credentials, not your password.
+Zotify also supports separate OAuth credentials for optional custom-client Web API
+access at `.spotisync-api_credentials.json`; SpotiSync disables that mode and does
+not normally create this second file. Existing credentials from `/data` migrate
+automatically on startup, including the optional API file if present. An existing
+hidden destination takes precedence; legacy files are removed only after successful
+migration. Disconnecting Spotify removes both hidden files and any legacy copies.
+
+Credential files use owner-only permissions (`0600`) but are **not encrypted**.
+Hidden filenames do not provide access control. Exclude these files from shared
+music folders, published archives, and public backups; never commit or share them.
+
 A new named volume inherits the image directory's selected UID/GID ownership.
 Rebuilding with different IDs does **not** change ownership of an existing volume
 or host music folder. Stop the service and migrate their ownership if IDs change.
-Keep the state volume private and back it up along with your music; authentication
-files are sensitive and must not be committed or shared.
+Keep the state volume private and back it up along with your music. If backing up
+credentials, use private, protected storage.
 
 Mounting `/etc/localtime` makes scheduling follow the host computer's local time
 and daylight-saving rules. `/etc/timezone` is deliberately not required because
@@ -78,8 +94,10 @@ docker compose stop
 
 `docker compose down` removes the container and network but preserves the named
 state volume and music bind folder. **Do not use `docker compose down -v` unless
-you intend to delete saved state and authentication.** It deletes the state
-volume, though it does not delete the host music folder.
+you intend to delete saved state.** It deletes the state volume, but does not delete
+the host music folder or migrated credentials. Disconnect Spotify in the UI to
+remove saved login files. Before the first successful migration, legacy credentials
+still reside in the state volume and would be deleted with it.
 
 ## Sync Behavior
 
@@ -119,6 +137,79 @@ volume, though it does not delete the host music folder.
   or mismatched deletion captures may remain under `.spotisync-quarantine` with
   an `intent.json` record inside the music folder for conservative recovery.
 
+## Google Drive Sync
+
+The **Google Drive sync** panel under **Daily schedule** uploads verified
+downloaded music into its own `SpotiSync` folder in My Drive. **Connect Drive**
+uses a saved connection or opens Google's account chooser. **Sync now** uploads
+manually; **Open music folder in Drive** opens the destination.
+
+### Reuse an existing rclone account
+
+If this computer already has a Google Drive rclone remote with its own Google
+client ID and secret, import that one account into the running SpotiSync server:
+
+```sh
+uv run python -m spotisync.import_drive gdrive-logan
+```
+
+Replace `gdrive-logan` with your remote's name from `rclone listremotes`. The helper
+copies only that remote's OAuth credentials through the local API, verifies the
+Google account, and enables automatic sync. It does not change rclone's config,
+mount it in Docker, or print credentials. Rclone is needed only for this import,
+not for uploads or token refresh. Its retired shared Google client is unsupported;
+the remote must have its own client ID and secret.
+
+### Connect a new account
+
+Use **Connection settings → Use a different Google account** to choose a new
+account using the saved app credentials. New installations need a Google OAuth
+app first: enable the Drive API in a Google Cloud project, configure its consent
+screen, and create a **Desktop app** OAuth client. Import its downloaded JSON in
+Connection settings, then click **Connect Drive**. For a **Web application**
+client, register the exact redirect URI
+`http://127.0.0.1:8000/api/drive/callback`. Use a browser on the SpotiSync computer.
+For apps in Google's Testing mode, add the Google account as a test user; refresh
+tokens may expire after seven days. Google Workspace policy can restrict access.
+
+New browser authorizations request `drive.file` scope, giving access to files
+created by this app. Imported rclone credentials retain their original scopes;
+SpotiSync operates only on its dedicated destination folder. Tokens refresh
+automatically. **Disconnect** removes SpotiSync's saved account tokens without
+revoking the shared Google grant used by rclone, and keeps uploaded music.
+
+### Automatic uploads
+
+Automatic sync defaults to enabled: an initial upload is queued after connecting,
+then after Spotify sync jobs and offline conversions finish. Drive also runs on
+the daily 03:00 schedule independently of the Spotify connection, with startup
+catch-up during 03:00–08:00. Spotify work runs first when both are due; uploads
+and local music jobs are serialized. Uncheck automatic sync in Connection
+settings and save to use manual uploads only.
+
+- Only successfully downloaded playback files recorded in SpotiSync's database
+  are uploaded, preserving `Playlists/`, `Albums/`, and `Songs/` paths. Hidden
+  originals, credentials, state, unmanaged files, symlinks, and externally modified
+  files are excluded.
+- Remote MD5 checksums skip identical audio. Previously uploaded files can be
+  updated from new verified local content. Different same-name files, detected
+  remote edits, and duplicate destination names are reported as conflicts.
+  Local removals never delete cloud copies; format changes may leave both formats
+  in Drive.
+- Resumable uploads stream audio without loading entire songs into memory.
+  Progress and errors appear in the panel. Automatic sync retries failed passes
+  after at least five minutes, honoring longer Google rate-limit cooldowns.
+  Completed files are skipped on retries and after restart. Google account
+  storage, upload limits, and permissions still apply.
+- Google client secrets and OAuth tokens live in
+  `SPOTISYNC_STATE_DIR/drive-credentials.json` (`/data/drive-credentials.json` in
+  Docker), with owner-only permissions outside the music folder. They are never
+  returned through the state/settings API. Include this file only in private
+  state backups.
+
+Automated Drive tests use mocked Google responses; live connectivity requires
+your account.
+
 ## Audio Output
 
 Every download saves a verified native Ogg original in
@@ -128,10 +219,15 @@ even when a song leaves a playlist or you remove tracking. Back up this hidden
 folder with the database and music. Originals and visible Ogg outputs are separate
 copies, so editing playback tags cannot change the original.
 
-Choose native Ogg, MP3, or AAC (stored in an `.m4a` container) for visible files in
-the playlist/album/song folders. MP3 and AAC are encoded with FFmpeg from the saved
-original, never from another lossy output. Selecting Ogg restores a byte-identical
-copy of the original, not an MP3/AAC-to-Ogg transcode. Metadata and embedded cover
+Choose native Ogg, MP3, AAC (stored in an `.m4a` container), WAV, or FLAC for visible
+files in the playlist/album/song folders. MP3, AAC, WAV, and FLAC are produced with
+FFmpeg from the saved original, never from another lossy output. WAV uses
+uncompressed 16-bit PCM; FLAC compresses 16-bit audio losslessly. Both preserve
+the original sample rate and channel count, without restoring audio detail absent
+from the Spotify source. FLAC preserves Vorbis comments and embedded artwork;
+WAV metadata and artwork are embedded as ID3 tags; display support varies between
+playback apps. Selecting Ogg restores a byte-identical copy of the original,
+not an MP3/AAC-to-Ogg transcode. Metadata and embedded cover
 art are preserved and verified along with codec, duration, and full audio decode.
 The best Spotify source quality available to the account is requested.
 
@@ -144,6 +240,19 @@ Verified replacements publish before the previous managed output is removed;
 modified or unknown files are preserved. Progress and errors appear below the
 selector. Conversion jobs are serialized with sync jobs and resume after restart.
 Conversion works without a Spotify connection and preserves prior playback on failure.
+
+**Parallel conversion:** existing-song conversion uses up to eight independent
+workers by default. Each worker runs
+FFmpeg with one encoding thread. Original adoption and database publication stay
+serialized, while encoding and verification of separate songs run concurrently.
+Progress shows active workers and processed songs. Out-of-order completions are
+saved individually, so restarts do not re-encode already completed entries.
+Shutdown cancels and joins every conversion worker before closing local state.
+
+Set `SPOTISYNC_CONVERSION_WORKERS` from **1 to 32** to tune parallelism. For Docker,
+set it in `.env` and recreate the service with `docker compose up -d`; for a local
+run, export it before launching. Conversion still runs as one job: Spotify sync
+and Drive uploads wait until that job finishes.
 
 ### Source Quality
 

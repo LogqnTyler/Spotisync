@@ -4,12 +4,13 @@ from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .core import SOURCE_QUALITIES, SyncService
+from .formats import EXTENSIONS
 
 
 class MediaInput(BaseModel):
@@ -24,6 +25,22 @@ class SettingsInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     format: str | None = None
     quality: str | None = None
+
+
+class DriveSettingsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    client_id: str = Field(min_length=1, max_length=256)
+    client_secret: str = Field(default="", max_length=512)
+    auto_sync: bool = True
+
+
+class DriveImportInput(DriveSettingsInput):
+    token: dict[str, str]
+
+
+class DriveConnectInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    new_account: bool = False
 
 
 def create_app(*, service=None):
@@ -50,7 +67,7 @@ def create_app(*, service=None):
                 origin and origin != f"{request.url.scheme}://{request.headers.get('host')}"
             ):
                 return JSONResponse({"detail": "Cross-origin requests are not allowed."}, status_code=403)
-            if request.url.path in {"/api/items", "/api/sync", "/api/settings", "/api/convert"} and request.method != "DELETE":
+            if request.url.path in {"/api/items", "/api/sync", "/api/settings", "/api/convert", "/api/drive/settings", "/api/drive/connect", "/api/drive/import", "/api/drive/sync", "/api/drive/disconnect"} and request.method != "DELETE":
                 if request.headers.get("content-type", "").split(";", 1)[0] != "application/json":
                     return JSONResponse({"detail": "Use application/json."}, status_code=415)
         response = await call_next(request)
@@ -104,8 +121,8 @@ def create_app(*, service=None):
         fields = value.model_fields_set
         if not fields:
             raise HTTPException(400, "Provide format or quality.")
-        if "format" in fields and value.format not in {"ogg", "mp3", "aac"}:
-            raise HTTPException(400, "Choose ogg, mp3, or aac.")
+        if "format" in fields and value.format not in EXTENSIONS:
+            raise HTTPException(400, "Choose ogg, mp3, aac, wav, or flac.")
         if "quality" in fields and value.quality not in SOURCE_QUALITIES:
             raise HTTPException(400, "Choose auto, normal, high, or very_high source quality.")
         service = request.app.state.service
@@ -132,6 +149,41 @@ def create_app(*, service=None):
     @app.post("/api/account/disconnect")
     async def disconnect(request: Request):
         await request.app.state.service.disconnect()
+        return {"status": "ok"}
+
+    @app.put("/api/drive/settings")
+    async def drive_settings(value: DriveSettingsInput, request: Request):
+        drive = request.app.state.service.drive
+        drive.configure(**value.model_dump())
+        return drive.snapshot()
+
+    @app.post("/api/drive/import")
+    async def drive_import(value: DriveImportInput, request: Request):
+        service = request.app.state.service
+        if service.busy:
+            raise RuntimeError("Wait for the current job before importing a Drive connection.")
+        await service.drive.import_account(**value.model_dump())
+        return service.drive.snapshot()
+
+    @app.post("/api/drive/connect", status_code=202)
+    async def drive_connect(value: DriveConnectInput, request: Request):
+        return request.app.state.service.drive.start_connect(new_account=value.new_account)
+
+    @app.get("/api/drive/callback")
+    async def drive_callback(request: Request, state: str = Query(default="", max_length=256),
+                             code: str | None = Query(default=None, max_length=2048),
+                             error: str | None = Query(default=None, max_length=256)):
+        await request.app.state.service.drive.callback(state, code, error)
+        return RedirectResponse("/", status_code=303)
+
+    @app.post("/api/drive/sync", status_code=202)
+    async def drive_sync(request: Request):
+        request.app.state.service.drive.start()
+        return {"status": "queued"}
+
+    @app.post("/api/drive/disconnect")
+    async def drive_disconnect(request: Request):
+        await request.app.state.service.drive.disconnect()
         return {"status": "ok"}
 
     static = Path(__file__).parent / "static"

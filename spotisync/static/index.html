@@ -7,8 +7,8 @@
     <meta name="darkreader-lock">
     <meta name="theme-color" content="#ffffff">
     <title>SpotiSync | Your music, kept close</title>
-    <link rel="stylesheet" href="/static/style.css?v=offline-progress-header-1">
-    <script src="/static/app.js?v=offline-progress-header-1" defer></script>
+    <link rel="stylesheet" href="/static/style.css?v=wav-flac-output-1">
+    <script src="/static/app.js?v=wav-flac-output-1" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#library">Skip to library</a>
@@ -82,6 +82,8 @@
                 <option value="ogg" selected>Native Ogg (default)</option>
                 <option value="mp3">MP3</option>
                 <option value="aac">AAC</option>
+                <option value="wav">WAV (16-bit PCM)</option>
+                <option value="flac">FLAC (16-bit lossless)</option>
               </select>
               <button id="convert-button" class="button button-secondary" type="button" disabled>Convert existing songs</button>
             </div>
@@ -96,6 +98,7 @@
               <p id="quality-help" class="muted">Changing source quality updates existing songs on next sync. Higher quality may need a new download.</p>
             </div>
             <p class="muted">Converts successful downloads offline from .spotisync-originals. Missing originals or quality versions are skipped; use Sync to fetch them.</p>
+            <p class="muted">WAV and FLAC use 16-bit audio at the original sample rate. WAV is uncompressed; FLAC compresses losslessly. Neither improves on the Spotify source.</p>
             <p id="conversion-status" class="feedback" role="status" aria-live="polite" hidden></p>
             <details id="conversion-details" hidden>
               <summary>Conversion details</summary>
@@ -107,6 +110,39 @@
             <p id="schedule-time">3:00 AM local time <span class="muted">/ retries through 8:00 AM</span></p>
             <p id="schedule-zone" class="muted">Initial pass may continue past the retry cutoff.</p>
             <p id="next-run" class="muted" hidden></p>
+            <section class="drive-preference" aria-labelledby="drive-title">
+              <h3 id="drive-title" class="section-kicker">Google Drive sync</h3>
+              <p id="drive-account-status">Checking Drive connection...</p>
+              <p class="muted">Keep your downloaded music in a SpotiSync folder in Google Drive, with matching playlist and album folders.</p>
+              <div class="drive-actions">
+                <button id="drive-connect-button" class="button button-secondary" type="button" disabled>Connect Drive</button>
+                <button id="drive-sync-button" class="button button-secondary" type="button" hidden disabled>Sync now</button>
+                <button id="drive-disconnect-button" class="button button-quiet" type="button" hidden>Disconnect</button>
+              </div>
+              <a id="drive-auth-link" class="text-link" target="_blank" rel="noopener noreferrer" hidden>Open Google authorization</a>
+              <a id="drive-folder-link" class="text-link" target="_blank" rel="noopener noreferrer" hidden>Open music folder in Drive</a>
+              <p id="drive-sync-status" class="feedback" role="status" aria-live="polite"></p>
+              <p id="drive-last-sync" class="muted" hidden></p>
+              <p id="drive-feedback" class="feedback" role="status" aria-live="polite"></p>
+              <details id="drive-error-details" hidden><summary>Drive sync details</summary><ul id="drive-errors" class="error-list"></ul></details>
+              <details id="drive-setup">
+                <summary>Connection settings</summary>
+                <form id="drive-settings-form" class="drive-settings-form">
+                  <label class="drive-auto-label" for="drive-auto-sync"><input id="drive-auto-sync" type="checkbox" checked disabled> Sync automatically after music syncs and conversions, and daily at 3 AM</label>
+                  <p class="muted">An existing Google connection can be imported locally. For a new setup, import a Google Desktop OAuth app JSON file or enter its client ID and secret below.</p>
+                  <label for="drive-client-json">Import Google app JSON</label>
+                  <input id="drive-client-json" type="file" accept=".json,application/json" disabled>
+                  <label for="drive-client-id">Client ID</label>
+                  <input id="drive-client-id" name="client_id" autocomplete="off" spellcheck="false" maxlength="256" required disabled>
+                  <label for="drive-client-secret">Client secret</label>
+                  <input id="drive-client-secret" name="client_secret" type="password" autocomplete="new-password" maxlength="512" placeholder="Enter your Google app secret" disabled>
+                  <p class="muted">For a Web OAuth app, register this redirect URI: <code id="drive-redirect-uri">http://127.0.0.1:8000/api/drive/callback</code></p>
+                  <button id="drive-save-button" class="button button-secondary" type="submit" disabled>Save Drive settings</button>
+                </form>
+                <button id="drive-switch-button" class="button button-quiet" type="button" disabled>Use a different Google account</button>
+              </details>
+              <p class="muted">Uploads managed playback files only. Credentials, cached originals, and other local files stay on this machine. Removing local songs keeps uploaded copies in Drive.</p>
+            </section>
           </div>
         </section>
       </main>

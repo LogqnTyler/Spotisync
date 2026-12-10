@@ -236,6 +236,7 @@ def test_media_thumbnail_endpoint_validates_required_query(web, public_get, para
 def test_connect_disconnect_state_and_fake_credentials_are_not_returned(web):
     client, service, runner = web
     for name in ("credentials.json", "api_credentials.json"):
+        (service.music_dir / f".spotisync-{name}").write_text('{"test_only": "fake-private-token"}')
         (service.state_dir / name).write_text('{"test_only": "fake-private-token"}')
     response = client.post("/api/account/connect", headers={"origin": BASE_URL})
     assert response.status_code == 202 and response.json() == {"status": "connecting"}
@@ -253,6 +254,8 @@ def test_connect_disconnect_state_and_fake_credentials_are_not_returned(web):
     assert service.setting("auth_valid") is False and service.setting("username") is None
     assert not (service.state_dir / "credentials.json").exists()
     assert not (service.state_dir / "api_credentials.json").exists()
+    assert not (service.music_dir / ".spotisync-credentials.json").exists()
+    assert not (service.music_dir / ".spotisync-api_credentials.json").exists()
     runner.stop.assert_awaited()
 
 
@@ -302,7 +305,7 @@ def test_api_media_schema_validation(web, body):
     assert service.snapshot()["items"] == []
 
 
-@pytest.mark.parametrize("fmt", ["ogg", "mp3", "aac"])
+@pytest.mark.parametrize("fmt", ["ogg", "mp3", "aac", "wav", "flac"])
 def test_api_format_setting(web, fmt):
     client, service, runner = web
     response = client.put("/api/settings", json={"format": fmt})
@@ -374,12 +377,12 @@ def test_requested_heading_conversion_button_and_brand_color(web):
     assert "font-family: Georgia" not in styles
 
 
-@pytest.mark.parametrize("fmt", ["flac", "OGG", "", "wav"])
+@pytest.mark.parametrize("fmt", ["aiff", "OGG", "", "wave"])
 def test_api_invalid_format_does_not_change_setting(web, fmt):
     client, service, runner = web
     response = client.put("/api/settings", json={"format": fmt})
     assert response.status_code == 400
-    assert response.json()["detail"] == "Choose ogg, mp3, or aac."
+    assert response.json()["detail"] == "Choose ogg, mp3, aac, wav, or flac."
     assert client.get("/api/state").json()["settings"]["format"] == "ogg"
 
 

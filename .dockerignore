@@ -11,5 +11,7 @@
 **/.env.*
 **/credentials.json
 **/api_credentials.json
+**/.spotisync-credentials*
+**/.spotisync-api_credentials.json
 **/*.db
 **/*.sqlite*

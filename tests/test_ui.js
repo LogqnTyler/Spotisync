@@ -159,6 +159,67 @@ test("offline conversion skips are processed but not labeled failures", () => {
   assert.equal(h.get("conversion-errors").children.length, 2);
 });
 
+test("parallel conversion status reports active workers without changing processed totals", () => {
+  const h = harness();
+  h.state.conversion = { running: true, format: "flac", total: 10, completed: 2, failed: 1,
+    skipped: 0, active: 4, workers: 4, errors: [], skips: [] };
+  h.ui.renderState();
+  assert.match(h.get("conversion-status").textContent, /3 \/ 10 processed/);
+  assert.match(h.get("conversion-status").textContent, /4 active \/ 4 workers/);
+});
+
+test("Drive status shows progress, remote errors, and locks overlapping music jobs", () => {
+  const h = harness();
+  h.state.account.connected = true;
+  h.state.drive = { connected: true, configured: true, running: true, username: "music@example.test",
+    completed: 3, total: 5, uploaded: 2, unchanged: 1, failed: 1,
+    errors: [{ name: "song.ogg", message: "Remote file preserved" }] };
+  h.ui.renderState();
+  assert.match(h.get("drive-account-status").textContent, /music@example.test/);
+  assert.match(h.get("drive-sync-status").textContent, /3 \/ 5 files processed; 2 uploaded, 1 unchanged/);
+  assert.equal(h.get("drive-errors").children.length, 1);
+  assert.equal(h.get("drive-error-details").hidden, false);
+  assert.equal(h.get("sync-all-button").disabled, true);
+  assert.equal(h.get("convert-button").disabled, true);
+  assert.equal(h.get("drive-disconnect-button").disabled, true);
+});
+
+test("Drive polling preserves unsaved credentials and never fills client secret", () => {
+  const h = harness();
+  h.state.drive = { configured: true, client_id: "saved-id", auto_sync: true };
+  h.ui.renderState();
+  h.get("drive-client-id").value = "unsaved-id";
+  h.get("drive-client-secret").value = "typed-secret";
+  h.get("drive-auto-sync").checked = false;
+  h.ui.renderState();
+  assert.equal(h.get("drive-client-id").value, "unsaved-id");
+  assert.equal(h.get("drive-client-secret").value, "typed-secret");
+  assert.equal(h.get("drive-auto-sync").checked, false);
+});
+
+test("Drive settings submit sends only Drive configuration and clears typed secret", async () => {
+  const h = harness();
+  h.state.drive = { configured: false };
+  h.ui.renderState();
+  h.get("drive-client-id").value = "drive-id";
+  h.get("drive-client-secret").value = "drive-secret";
+  h.get("drive-auto-sync").checked = false;
+  h.fetch((path, options) => {
+    if (path === "/api/drive/settings") {
+      assert.equal(options.method, "PUT");
+      h.state.drive = { configured: true, client_id: "drive-id", auto_sync: false };
+      return response(h.state.drive);
+    }
+    return response(h.state);
+  });
+  h.get("drive-settings-form").emit("submit");
+  await settle();
+  const mutation = h.calls.find((call) => call.path === "/api/drive/settings");
+  assert.deepEqual(JSON.parse(mutation.body), { client_id: "drive-id", client_secret: "drive-secret", auto_sync: false });
+  assert.equal(h.get("drive-client-secret").value, "");
+  assert.equal(h.calls.filter((call) => call.method !== "GET").length, 1);
+});
+
 for (const failure of ["null", "http", "network"]) {
   test(`negative artwork lookup (${failure}) retries at 60 seconds, not before`, async () => {
     const h = harness(), art = h.ui.createArtwork("TR");
@@ -307,6 +368,30 @@ test("local Spotify URIs retain fallback without any lookup", async () => {
   assert.equal(art.image.hidden, true);
   assert.equal(art.fallback.textContent, "LOCAL");
 });
+
+for (const format of ["wav", "flac"]) {
+  test(`${format} selection saves only format without starting conversion or changing quality`, async () => {
+    const h = harness();
+    h.state.settings.quality = "high";
+    h.ui.renderState();
+    h.fetch((path, options) => {
+      if (path === "/api/settings") {
+        assert.equal(options.method, "PUT");
+        assert.deepEqual(JSON.parse(options.body), { format });
+        h.state.settings.format = format;
+        return response(h.state.settings);
+      }
+      assert.equal(path, "/api/state");
+      return response(h.state);
+    });
+    h.get("format-select").value = format;
+    h.get("format-select").emit("change");
+    await settle();
+    assert.deepEqual(h.calls.map((call) => call.path), ["/api/settings", "/api/state"]);
+    assert.equal(h.get("format-select").value, format);
+    assert.equal(h.state.settings.quality, "high");
+  });
+}
 
 for (const quality of ["auto", "normal", "high", "very_high"]) {
   test(`quality change sends only PUT {quality: ${quality}} and preserves format`, async () => {

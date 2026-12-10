@@ -32,6 +32,7 @@ from types import MethodType, SimpleNamespace
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from unittest.mock import patch
 
+from .formats import CODECS, ENCODERS, EXTENSIONS, ID3_FORMATS
 
 CHUNK_TIMEOUT = 30.0
 AUTH_TIMEOUT = 180.0
@@ -318,7 +319,7 @@ def _stream_scope():
         yield
 
 
-def initialize(state_dir: Path, root: Path, fmt: str = "ogg", quality: str = "auto"):
+def initialize(state_dir: Path, root: Path, fmt: str = "ogg", quality: str = "auto", *, music_dir: Path):
     # api.py creates class-level paths during import. Never call Zotify.boot/load.
     from zotify.config import CONFIG_VALUES, Config, Zotify
     from zotify.const import DEFAULT, TYPE
@@ -330,8 +331,8 @@ def initialize(state_dir: Path, root: Path, fmt: str = "ogg", quality: str = "au
         values[key] = str(value).lower() == "true" if cast is bool else cast(value)
     values.update({
         "DEBUG": False, "ROOT_PATH": str(root), "ROOT_PODCAST_PATH": str(root),
-        "CREDENTIALS_LOCATION": str(state_dir / "credentials.json"),
-        "API_CREDENTIALS_LOCATION": str(state_dir / "api_credentials.json"),
+        "CREDENTIALS_LOCATION": str(music_dir / ".spotisync-credentials.json"),
+        "API_CREDENTIALS_LOCATION": str(music_dir / ".spotisync-api_credentials.json"),
         "SONG_ARCHIVE_LOCATION": str(root / ".song_archive"),
         "TEMP_DOWNLOAD_DIR": str(root), "OUTPUT": "{id}",
         "DOWNLOAD_FORMAT": fmt, "DOWNLOAD_QUALITY": quality, "API_CLIENT_ID": "",
@@ -355,15 +356,15 @@ def initialize(state_dir: Path, root: Path, fmt: str = "ogg", quality: str = "au
     api.Content._path_root = root
     api.Episode._path_root = root
     api.Show._path_root = root
-    api.Track._codec = {"ogg": "copy", "mp3": "libmp3lame", "aac": "aac"}[fmt]
-    api.Track._ext = {"ogg": "ogg", "mp3": "mp3", "aac": "m4a"}[fmt]
+    api.Track._codec = ENCODERS[fmt]
+    api.Track._ext = EXTENSIONS[fmt].removeprefix(".")
     api.HierarchicalNode.ALL_NODES.clear()
     api.ParentStack.SKIPPABLE_CACHE.clear()
     api.ParentStack.PBARS = []
     return api
 
 
-def _builder(state_dir: Path):
+def _builder(music_dir: Path, *, state_dir: Path):
     from librespot.core import Session
 
     conf = Session.Configuration.Builder().build()
@@ -371,49 +372,54 @@ def _builder(state_dir: Path):
     conf.cache_dir = str(state_dir / "cache")
     conf.do_cache_clean_up = False
     conf.store_credentials = False
-    conf.stored_credentials_file = str(state_dir / "credentials.json")
+    conf.stored_credentials_file = str(music_dir / ".spotisync-credentials.json")
     conf.retry_on_chunk_error = False
     return Session.Builder(conf).set_device_name("SpotiSync")
 
 
-def saved_session(state_dir: Path):
+def saved_session(music_dir: Path, *, state_dir: Path):
     from librespot.core import Session
     from librespot.proto.Authentication_pb2 import AuthenticationType
 
     try:
-        path = state_dir / "credentials.json"
-        if path.is_symlink():
-            raise ValueError()
-        creds = json.loads(path.read_text())
-        if (not isinstance(creds, dict) or not isinstance(creds.get("username"), str)
-                or not creds["username"] or creds.get("type") !=
-                AuthenticationType.Name(AuthenticationType.AUTHENTICATION_STORED_SPOTIFY_CREDENTIALS)):
-            raise ValueError()
-        if not base64.b64decode(creds["credentials"], validate=True):
-            raise ValueError()
-        path.chmod(0o600)
+        path = music_dir / ".spotisync-credentials.json"
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError()
+            with os.fdopen(fd, "r", closefd=False) as file:
+                creds = json.load(file)
+            if (not isinstance(creds, dict) or not isinstance(creds.get("username"), str)
+                    or not creds["username"] or creds.get("type") !=
+                    AuthenticationType.Name(AuthenticationType.AUTHENTICATION_STORED_SPOTIFY_CREDENTIALS)):
+                raise ValueError()
+            if not base64.b64decode(creds["credentials"], validate=True):
+                raise ValueError()
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
     except (OSError, ValueError, KeyError, TypeError):
         raise WorkerFailure("auth_required", "Saved Spotify credentials missing or invalid.") from None
     try:
-        return _builder(state_dir).stored(base64.b64encode(json.dumps(creds).encode())).create()
+        return _builder(music_dir, state_dir=state_dir).stored(base64.b64encode(json.dumps(creds).encode())).create()
     except Session.SpotifyAuthenticationException:
         raise WorkerFailure("auth_required", "Saved Spotify credentials rejected; authenticate again.") from None
 
 
-def _save_credentials(state_dir: Path, session):
-    fd, filename = tempfile.mkstemp(prefix=".credentials-", suffix=".json", dir=state_dir)
+def _save_credentials(music_dir: Path, session):
+    fd, filename = tempfile.mkstemp(prefix=".spotisync-credentials-", suffix=".json", dir=music_dir)
     try:
         with os.fdopen(fd, "w") as file:
             json.dump(session.credentials(), file)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(filename, state_dir / "credentials.json")
+        os.replace(filename, music_dir / ".spotisync-credentials.json")
     finally:
         if os.path.exists(filename):
             os.unlink(filename)
 
 
-def authenticate(state_dir: Path, emit):
+def authenticate(music_dir: Path, emit, *, state_dir: Path):
     from librespot.core import MercuryRequests, OAuth, Session
 
     oauth = OAuth(MercuryRequests.keymaster_client_id, "http://127.0.0.1:4381/login", None)
@@ -500,14 +506,14 @@ def authenticate(state_dir: Path, emit):
     if outcome.get("denied"):
         raise WorkerFailure("auth_required", "Spotify authorization was declined.")
     oauth.set_code(outcome["code"]).request_token()
-    builder = _builder(state_dir)
+    builder = _builder(music_dir, state_dir=state_dir)
     builder.login_credentials = oauth.get_credentials()
     try:
         session = builder.create()
     except Session.SpotifyAuthenticationException:
         raise WorkerFailure("auth_required", "Spotify rejected authentication.") from None
     try:
-        _save_credentials(state_dir, session)
+        _save_credentials(music_dir, session)
     except BaseException:
         session.close()
         raise
@@ -683,7 +689,7 @@ def _verify_file(path: Path, fmt: str, track, expected: tuple[dict, dict, dict],
         info = json.loads(probe.stdout)
         audio = [s for s in info["streams"] if s.get("codec_type") == "audio"]
         stage = "codec"
-        expected_codec = {"ogg": "vorbis", "mp3": "mp3", "aac": "aac"}[fmt]
+        expected_codec = CODECS[fmt]
         if len(audio) != 1:
             raise WorkerFailure("error", f"Downloaded audio failed codec verification (audio streams: actual={len(audio)}, expected=1).")
         actual_codec = audio[0].get("codec_name")
@@ -714,8 +720,8 @@ def _verify_file(path: Path, fmt: str, track, expected: tuple[dict, dict, dict],
             for key, value in group.items():
                 safe_key = key if re.fullmatch(r"[A-Za-z0-9_]{1,80}", key) else "unknown"
                 stage = f"metadata ({name}: {safe_key})"
-                if fmt == "ogg" and key == "year" and value is not None:
-                    # Ogg stores year and custom date in the same physical tag. The
+                if fmt in {"ogg", "flac"} and key == "year" and value is not None:
+                    # Vorbis comments store year and custom date in the same physical tag. The
                     # installed sanitizer cannot read YYYY-MM, so compare its year directly.
                     dates = tags._get_raw("date")
                     mismatch = (not dates or len(dates) != 1
@@ -737,10 +743,10 @@ def _verify_file(path: Path, fmt: str, track, expected: tuple[dict, dict, dict],
                 continue
             safe_key = key if re.fullmatch(r"[A-Za-z0-9_]{1,80}", key) else "unknown"
             stage = f"metadata (custom: {safe_key})"
-            physical_key = ("TXXX:" + key.upper() if fmt == "mp3" else
+            physical_key = ("TXXX:" + key.upper() if fmt in ID3_FORMATS else
                             "----:com.apple.iTunes:" + key if fmt == "aac" else key)
             stored = tags.file_tags.mfile.tags.get(physical_key)
-            on_disk = (stored.text if fmt == "mp3" and stored is not None else
+            on_disk = (stored.text if fmt in ID3_FORMATS and stored is not None else
                        [v.decode("utf-8") for v in stored] if fmt == "aac" and stored is not None else stored)
             values = value if isinstance(value, list) else [value]
             if on_disk != [str(v) for v in values]:
@@ -772,6 +778,13 @@ def _tag_scope():
             MP4FreeForm(str(v).encode("utf-8")) for v in values]
 
     original_id3_setter = Id3File._ft_setter
+    original_set_custom = Tagger._set_custom
+
+    def set_custom(self, key, value):
+        if self.path.suffix.lower() == ".wav":
+            self._custom_mp3_tag(key, value)
+        else:
+            original_set_custom(self, key, value)
 
     def id3_setter(self, key, value, appendable=True):
         if key not in {"TPE1", "TPE2", "TCON", "TIT2", "TALB", "TCOM", "TSRC", "COMM", "USLT"}:
@@ -789,6 +802,7 @@ def _tag_scope():
     # Upstream custom Ogg lists, MP4 integers and ID3 artist/genre lists are broken.
     with (patch.object(Tagger, "_custom_ogg_tag", custom_ogg),
           patch.object(Tagger, "_custom_m4a_tag", custom_m4a),
+          patch.object(Tagger, "_set_custom", set_custom),
           patch.object(Id3File, "_ft_setter", id3_setter)):
         yield
 
@@ -854,7 +868,7 @@ def convert_result(source: Path, output_dir: Path, fmt: str, uri: str | None = N
                                 artists=raw.get("artist", []))
         stage = "source verification"
         info = _verify_file(source, "ogg", track, expected, Tagger)
-        destination_path = output_dir / (ident + {"ogg": ".ogg", "mp3": ".mp3", "aac": ".m4a"}[fmt])
+        destination_path = output_dir / (ident + EXTENSIONS[fmt])
         stage = "output creation"
         # Exclusive creation prevents overwriting an existing file or following a symlink.
         with destination_path.open("xb"):
@@ -870,10 +884,14 @@ def convert_result(source: Path, output_dir: Path, fmt: str, uri: str | None = N
             bitrate = float(audio.get("bit_rate") or native.info.bitrate or 160000)
             bitrate = min((96000, 160000, 320000), key=lambda value: abs(value - bitrate))
             # No run_ffm: upstream deletes its input. No implicit cross-format metadata mapping.
+            encoding = ["-c:a", ENCODERS[fmt], "-threads", "1"]
+            if fmt not in {"wav", "flac"}:
+                encoding.extend(["-b:a", str(bitrate)])
+            elif fmt == "flac":
+                encoding.extend(["-sample_fmt", "s16"])
             subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-err_detect", "explode",
                             "-i", str(source), "-map", "0:a", "-map_metadata", "-1",
-                            "-c:a", {"mp3": "libmp3lame", "aac": "aac"}[fmt],
-                            "-b:a", str(bitrate), "-y", str(target)],
+                            *encoding, "-y", str(target)],
                            capture_output=True, check=True, timeout=180)
             stage = "metadata transfer"
             with _tag_scope():
@@ -1060,8 +1078,10 @@ def download_result(session, api, uri: str, output_dir: Path, fmt: str, quality:
     def convert(self, source, destination):
         # Stock conversion silently falls back to an unconverted .ogg on failure.
         options = ["-c:a", self._codec]
-        if fmt != "ogg":
+        if fmt not in {"ogg", "wav", "flac"}:
             options.extend(["-b:a", Zotify.DOWNLOAD_BITRATE])
+        elif fmt == "flac":
+            options.extend(["-sample_fmt", "s16"])
         self.run_ffm(source, None, destination, options)
         return "0s"
 
@@ -1123,7 +1143,7 @@ def download_result(session, api, uri: str, output_dir: Path, fmt: str, quality:
     if len(paths) != 1:
         raise WorkerFailure("error", "Download produced no verified output; retry later.")
     path = Path(paths[0])
-    if path.parent != output_dir or path.suffix != {"ogg": ".ogg", "mp3": ".mp3", "aac": ".m4a"}[fmt] or path.is_symlink():
+    if path.parent != output_dir or path.suffix != EXTENSIONS[fmt] or path.is_symlink():
         raise WorkerFailure("error", "Unexpected download output path or format.")
     _verify_file(path, fmt, track, expected, Tagger)
     row = _track_row(uri, raw, session)
@@ -1143,14 +1163,15 @@ def execute(command: dict, emit) -> dict:
     state_dir = _path(command, "state_dir")
     if state_dir.is_symlink():
         raise WorkerFailure("error", "state_dir must not be a symlink.")
+    music_dir = _path(command, "music_dir") if action != "convert" else None
     if action == "download" and isinstance(command.get("uri"), str) and command["uri"].strip().startswith("spotify:local:"):
         raise WorkerFailure("unavailable", "Local Spotify files cannot be downloaded.")
     uri = normalize_uri(command.get("uri"), track_only=action == "download") if action in {"metadata", "download"} else None
     if action == "convert" and "uri" in command:
         uri = normalize_uri(command["uri"], track_only=True)
     fmt = command.get("format", "ogg")
-    if action in {"download", "convert"} and fmt not in {"ogg", "mp3", "aac"}:
-        raise WorkerFailure("error", "format must be ogg, mp3, or aac.")
+    if action in {"download", "convert"} and fmt not in EXTENSIONS:
+        raise WorkerFailure("error", "format must be ogg, mp3, aac, wav, or flac.")
     quality = command.get("quality", "auto") if action == "download" else "auto"
     if not isinstance(quality, str) or quality not in {"auto", "normal", "high", "very_high"}:
         raise WorkerFailure("error", "quality must be auto, normal, high, or very_high.")
@@ -1160,6 +1181,8 @@ def execute(command: dict, emit) -> dict:
             raise WorkerFailure("error", "source_path must be an absolute canonical Ogg path.")
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     state_dir.chmod(0o700)
+    if music_dir is not None:
+        music_dir.mkdir(parents=True, exist_ok=True)
     session = None
     with contextlib.ExitStack() as scope:
         if action in {"download", "convert"}:
@@ -1171,13 +1194,16 @@ def execute(command: dict, emit) -> dict:
                 raise WorkerFailure("error", "output_dir must be an empty staging directory.")
         else:
             root = Path(scope.enter_context(tempfile.TemporaryDirectory(prefix="worker-", dir=state_dir)))
-        api = initialize(state_dir, root, fmt if action in {"download", "convert"} else "ogg", quality)
+        # Offline conversion never reads or writes the configured credential paths.
+        api = initialize(state_dir, root, fmt if action in {"download", "convert"} else "ogg", quality,
+                         music_dir=music_dir if music_dir is not None else root)
         if action == "convert":
             return convert_result(source, root, fmt, uri)
         scope.enter_context(_http_scope())
         scope.enter_context(_accesspoint_scope())
         try:
-            session = authenticate(state_dir, emit) if action == "auth" else saved_session(state_dir)
+            session = (authenticate(music_dir, emit, state_dir=state_dir) if action == "auth"
+                       else saved_session(music_dir, state_dir=state_dir))
             from zotify.config import LoginHandler, Zotify
 
             Zotify.SESSION = session

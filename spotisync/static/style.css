@@ -131,6 +131,21 @@ h2 { margin-top: 4px; font-size: 23px; letter-spacing: -.6px; font-weight: 550; 
 .format-preference summary { color: var(--danger); cursor: pointer; }
 select { display: block; width: fit-content; max-width: 100%; margin-top: 9px; border: 1px solid #c5d1c8; border-radius: 4px; background: var(--surface); color: var(--text); padding: 8px 32px 8px 10px; min-height: 40px; font-size: 12px; }
 .schedule-preference > p:first-of-type { font-size: 13px; margin-top: 14px; }
+.drive-preference { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--line); min-width: 0; }
+.drive-preference > p:first-of-type { margin-top: 10px; font-size: 13px; }
+.drive-preference details { margin-top: 12px; font-size: 12px; }
+.drive-preference summary { cursor: pointer; color: var(--muted); }
+.drive-preference code { display: block; margin-top: 8px; font-size: 11px; overflow-wrap: anywhere; }
+.drive-settings-form { display: grid; gap: 7px; margin-top: 14px; }
+.drive-settings-form > label { font-size: 12px; margin-top: 5px; }
+.drive-settings-form > input { width: 100%; min-width: 0; border: 1px solid #c5d1c8; border-radius: 4px; padding: 9px 10px; background: var(--surface); color: var(--text); }
+.drive-settings-form .muted { margin-top: 0; }
+.drive-auto-label { display: flex; align-items: flex-start; gap: 8px; }
+.drive-auto-label input { margin-top: 4px; flex-shrink: 0; accent-color: var(--green-ink); }
+.drive-settings-form .button { justify-self: start; margin-top: 6px; }
+.drive-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.drive-preference .feedback { font-size: 12px; }
+#drive-switch-button { margin-top: 12px; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 .skip-link { position: fixed; top: 10px; left: 10px; transform: translateY(-160%); background: var(--green); color: var(--text); padding: 10px; z-index: 10; }
 .skip-link:focus { transform: translateY(0); }

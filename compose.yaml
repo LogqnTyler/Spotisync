@@ -8,6 +8,7 @@ services:
     environment:
       SPOTISYNC_STATE_DIR: /data
       SPOTISYNC_MUSIC_DIR: /music
+      SPOTISYNC_CONVERSION_WORKERS: "${SPOTISYNC_CONVERSION_WORKERS:-8}"
       SPOTISYNC_OAUTH_BIND: 0.0.0.0
     ports:
       - "127.0.0.1:8000:8000"

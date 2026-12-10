@@ -23,6 +23,27 @@ import spotisync.core as core
 REAL_INSPECT_NATIVE_BITRATE = core.inspect_native_bitrate
 
 
+@pytest.mark.parametrize("configured,expected", [(None, 8), ("1", 1), ("8", 8), ("32", 32)])
+def test_conversion_worker_count_default_and_machine_override(tmp_path, monkeypatch, configured, expected):
+    if configured is None:
+        monkeypatch.delenv("SPOTISYNC_CONVERSION_WORKERS", raising=False)
+    else:
+        monkeypatch.setenv("SPOTISYNC_CONVERSION_WORKERS", configured)
+    service = SyncService(tmp_path / "state", tmp_path / "music")
+    try:
+        assert service.conversion_workers == expected
+        assert service.snapshot()["conversion"]["workers"] == expected
+    finally:
+        asyncio.run(service.close())
+
+
+@pytest.mark.parametrize("configured", ["0", "33", "many"])
+def test_conversion_worker_count_rejects_invalid_values(tmp_path, monkeypatch, configured):
+    monkeypatch.setenv("SPOTISYNC_CONVERSION_WORKERS", configured)
+    with pytest.raises(ValueError, match="1 to 32"):
+        SyncService(tmp_path / "state", tmp_path / "music")
+
+
 @pytest.fixture(autouse=True)
 def native_bitrates(monkeypatch):
     """Nominal-header fixture only; codec/decode/identity validation remains at FakeRunner's worker boundary."""
@@ -141,7 +162,7 @@ class FakeRunner:
             if data not in valid:
                 return {"status": "error", "message": "Fake native source validation failed."}
         if command in {"download", "convert"} and result["status"] == "ok":
-            filename = "verified" + {"ogg": ".ogg", "mp3": ".mp3", "aac": ".m4a"}[values["format"]]
+            filename = "verified" + {"ogg": ".ogg", "mp3": ".mp3", "aac": ".m4a", "wav": ".wav", "flac": ".flac"}[values["format"]]
             source = Path(values["output_dir"]) / filename
             if self.output_kind == "file":
                 data = (Path(values["source_path"]).read_bytes() if command == "convert" else
@@ -918,7 +939,7 @@ async def test_missing_or_empty_downloaded_file_is_repaired(service, damage):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("new_format,suffix", [("mp3", ".mp3"), ("aac", ".m4a")])
+@pytest.mark.parametrize("new_format,suffix", [("mp3", ".mp3"), ("aac", ".m4a"), ("wav", ".wav"), ("flac", ".flac")])
 async def test_format_change_affects_future_downloads_only(service, new_format, suffix):
     sync, runner, clock = service
     clock.value = clock.value.replace(hour=12)
@@ -1110,13 +1131,16 @@ async def test_persisted_job_is_not_resumed_outside_window(service, hour):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("saved_auth", [True, False])
-async def test_startup_probes_only_valid_saved_fake_credentials_and_catches_up(service, saved_auth):
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_startup_probes_only_valid_saved_fake_credentials_and_catches_up(service, saved_auth, legacy):
     sync, runner, clock = service
     add_item(sync, runner)
     sync.ready = False
     sync.account["connected"] = False
     sync.set_setting("auth_valid", saved_auth)
-    (sync.state_dir / "credentials.json").write_text('{"test_only": "not real credentials"}')
+    credentials = (sync.state_dir / "credentials.json" if legacy else
+                   sync.music_dir / ".spotisync-credentials.json")
+    credentials.write_text('{"test_only": "not real credentials"}')
     sleeping = asyncio.Event()
 
     async def hold_scheduler(seconds):
@@ -1128,6 +1152,8 @@ async def test_startup_probes_only_valid_saved_fake_credentials_and_catches_up(s
     sync.start()
     await asyncio.wait_for(sleeping.wait(), 3)
     assert sync.ready
+    assert (sync.music_dir / ".spotisync-credentials.json").exists()
+    assert not (sync.state_dir / "credentials.json").exists()
     assert sync.account["connected"] is saved_auth
     if saved_auth:
         await asyncio.wait_for(sync.task, 3)
@@ -1297,7 +1323,7 @@ async def test_disconnect_excludes_startup_probe_and_prevents_auth_resurrection(
     sync, runner, clock = service
     sync.ready = False
     sync.account["connected"] = False
-    (sync.state_dir / "credentials.json").write_text("{}")
+    (sync.music_dir / ".spotisync-credentials.json").write_text("{}")
     entered, sleeping = asyncio.Event(), asyncio.Event()
 
     async def probe(call):
@@ -1324,12 +1350,96 @@ async def test_disconnect_excludes_startup_probe_and_prevents_auth_resurrection(
     assert sync.ready and not sync.account["connected"]
     assert sync.setting("auth_valid") is False
     assert not (sync.state_dir / "credentials.json").exists()
+    assert not (sync.music_dir / ".spotisync-credentials.json").exists()
     assert runner.stop_count == 1
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+async def test_legacy_credentials_migrate_privately_without_overwriting_music_login(service, existing):
+    sync, runner, clock = service
+    mode = sync.music_dir.stat().st_mode
+    for name in ("credentials.json", "api_credentials.json"):
+        (sync.state_dir / name).write_bytes(b"old private credentials")
+        if existing:
+            (sync.music_dir / f".spotisync-{name}").write_bytes(b"current private credentials")
+    sync.set_setting("auth_valid", False)
+    sync.migrate_credentials()
+    sync.migrate_credentials()
+    for name in ("credentials.json", "api_credentials.json"):
+        path = sync.music_dir / f".spotisync-{name}"
+        assert path.read_bytes() == (b"current private credentials" if existing else b"old private credentials")
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert not (sync.state_dir / name).exists()
+    assert sync.music_dir.stat().st_mode == mode
+    assert sync.setting("auth_valid") is False
+    assert sorted(path.name for path in sync.music_dir.iterdir()) == [
+        ".spotisync-api_credentials.json", ".spotisync-credentials.json"]
+    await sync.disconnect()
+    sync.migrate_credentials()
+    assert not list(sync.music_dir.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["copy", "publish"])
+async def test_credential_migration_failure_keeps_legacy_and_cleans_temporary(service, monkeypatch, failure):
+    sync, runner, clock = service
+    source = sync.state_dir / "credentials.json"
+    source.write_bytes(b"private credentials")
+
+    def fail(*args, **kwargs):
+        raise OSError("Simulated filesystem failure")
+
+    if failure == "copy":
+        monkeypatch.setattr(core.shutil, "copyfileobj", fail)
+    else:
+        monkeypatch.setattr(core, "rename_noreplace", fail)
+    with pytest.raises(OSError, match="Simulated filesystem failure"):
+        sync.migrate_credentials()
+    assert source.read_bytes() == b"private credentials"
+    assert not list(sync.music_dir.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location", ["source", "destination"])
+async def test_credential_migration_rejects_symlinks(service, tmp_path, location):
+    sync, runner, clock = service
+    outside = tmp_path / "outside-secret"
+    outside.write_bytes(b"unrelated private data")
+    mode = outside.stat().st_mode
+    source = sync.state_dir / "credentials.json"
+    destination = sync.music_dir / ".spotisync-credentials.json"
+    if location == "source":
+        source.symlink_to(outside)
+    else:
+        source.write_bytes(b"private credentials")
+        destination.symlink_to(outside)
+    with pytest.raises(OSError):
+        sync.migrate_credentials()
+    assert source.exists()
+    assert outside.read_bytes() == b"unrelated private data" and outside.stat().st_mode == mode
+    assert not list(sync.music_dir.glob(".spotisync-credentials-*"))
+
+
+@pytest.mark.asyncio
+async def test_worker_protocol_includes_separate_state_and_music_directories(tmp_path, monkeypatch):
+    runner = WorkerRunner(tmp_path / "state", tmp_path / "music")
+    original_spawn = asyncio.create_subprocess_exec
+
+    async def spawn(*args, **kwargs):
+        script = ("import json,sys; command=json.load(sys.stdin); "
+                  "print(json.dumps({'event':'result','status':'ok','received':command}),flush=True)")
+        return await original_spawn(sys.executable, "-c", script, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    result = await runner.run("probe")
+    assert result["received"] == {"command": "probe", "state_dir": str(tmp_path / "state"),
+                                  "music_dir": str(tmp_path / "music")}
+
+
+@pytest.mark.asyncio
 async def test_worker_repeated_cancel_kills_sigterm_ignoring_process_and_releases_slot(tmp_path, monkeypatch):
-    runner = WorkerRunner(tmp_path)
+    runner = WorkerRunner(tmp_path, tmp_path / "music")
     original_spawn = asyncio.create_subprocess_exec
     ready = asyncio.Event()
     processes = []
@@ -1370,7 +1480,7 @@ async def test_worker_repeated_cancel_kills_sigterm_ignoring_process_and_release
 
 @pytest.mark.asyncio
 async def test_worker_cancel_during_spawn_keeps_slot_and_cleans_up_child(tmp_path, monkeypatch):
-    runner = WorkerRunner(tmp_path)
+    runner = WorkerRunner(tmp_path, tmp_path / "music")
     original_spawn = asyncio.create_subprocess_exec
     entered, release = asyncio.Event(), asyncio.Event()
     processes = []
@@ -1819,7 +1929,7 @@ async def test_concurrent_publish_collision_advances_suffix_and_finishes_remaini
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("format", ["ogg", "mp3", "aac"])
+@pytest.mark.parametrize("format", ["ogg", "mp3", "aac", "wav", "flac"])
 async def test_unicode_names_fit_full_utf8_component_budget_including_collision_suffix(service, format):
     sync, runner, clock = service
     clock.value = clock.value.replace(hour=12)
@@ -1919,7 +2029,7 @@ async def test_quarantine_capture_refuses_to_overwrite_unknown_file(service, mon
 
 @pytest.mark.asyncio
 async def test_worker_cleanup_kills_sigterm_ignoring_descendant_after_leader_exits(tmp_path, monkeypatch):
-    runner = WorkerRunner(tmp_path)
+    runner = WorkerRunner(tmp_path, tmp_path / "music")
     original_spawn = asyncio.create_subprocess_exec
     ready = asyncio.Event()
     descendants = []
@@ -2004,7 +2114,7 @@ def source_row(service, number=1):
 def seed_legacy_downloads(sync, runner, fmt="aac", *numbers):
     item_id = add_item(sync, runner, 100, *(track(number) for number in numbers))
     sync.reconcile(item_id, runner.metadata[uri("playlist", 100)], "legacy")
-    suffix = {"ogg": ".ogg", "mp3": ".mp3", "aac": ".m4a"}[fmt]
+    suffix = {"ogg": ".ogg", "mp3": ".mp3", "aac": ".m4a", "wav": ".wav", "flac": ".flac"}[fmt]
     for row in rows(sync, item_id):
         relative = str(Path(sync.item(item_id)["folder"]) / (row["key"] + suffix))
         sync.path(relative).write_bytes(b"verified legacy " + fmt.encode() + b":" + row["uri"].encode())
@@ -2076,7 +2186,7 @@ async def test_ogg_playback_never_shares_original_inode_and_restore_preserves_na
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fmt", ["ogg", "mp3", "aac"])
+@pytest.mark.parametrize("fmt", ["ogg", "mp3", "aac", "wav", "flac"])
 async def test_missing_output_restores_selected_future_format_from_original(service, fmt):
     sync, runner, clock = service
     clock.value = clock.value.replace(hour=12)
@@ -2207,7 +2317,8 @@ async def test_offline_conversion_snapshots_format_and_shares_busy_gate_without_
     snapshot = sync.snapshot()
     assert snapshot["sync"]["running"] and snapshot["sync"]["phase"] == "conversion"
     assert snapshot["conversion"] == {"running": True, "total": 2, "completed": 0, "failed": 0,
-        "skipped": 0, "skips": [], "format": "aac", "quality": "auto", "current_track": "Song 1", "message": None, "errors": []}
+        "skipped": 0, "skips": [], "format": "aac", "quality": "auto", "current_track": "Song 1", "message": None, "errors": [],
+        "workers": min(sync.conversion_workers, 2), "active": min(sync.conversion_workers, 2)}
     for operation in (sync.start_conversion, sync.start_job, sync.start_connect, lambda: sync.remove(item_id)):
         with pytest.raises(RuntimeError):
             operation()
@@ -2219,6 +2330,129 @@ async def test_offline_conversion_snapshots_format_and_shares_busy_gate_without_
     assert all(row["format"] == "aac" for row in rows(sync, item_id))
     assert sync.conversion["completed"] == 2 and not sync.conversion["running"]
     assert not clock.sleeps and not sync.busy
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["wav", "flac"])
+async def test_parallel_conversion_uses_independent_bounded_workers_and_preserves_originals(service, fmt):
+    sync, runner, clock = service
+    clock.value = clock.value.replace(hour=12)
+    item_id = add_item(sync, runner, 100, *(track(number) for number in range(1, 7)))
+    await run_pass(sync, item_id)
+    originals = {row["path"]: row["hash"] for row in sync.db.execute("SELECT * FROM source_versions")}
+    sync.set_setting("format", fmt)
+    sync.conversion_workers = 3
+    entered, release = asyncio.Event(), asyncio.Event()
+    active, peak, workers = set(), 0, []
+
+    class Converter:
+        def __init__(self):
+            self.stopped = False
+            workers.append(self)
+
+        async def run(self, command, **kwargs):
+            nonlocal peak
+            assert command == "convert" and self not in active
+            active.add(self)
+            peak = max(peak, len(active))
+            if len(active) == 3:
+                entered.set()
+            try:
+                await release.wait()
+                return await runner.run(command, **kwargs)
+            finally:
+                active.remove(self)
+
+        async def stop(self):
+            self.stopped = True
+
+    sync.conversion_runner_factory = Converter
+    sync.start_conversion()
+    await asyncio.wait_for(entered.wait(), 3)
+    assert peak == 3 and sync.conversion["active"] == sync.conversion["workers"] == 3
+    assert sync.conversion["completed"] == 0
+    release.set()
+    await asyncio.wait_for(sync.task, 3)
+    assert len(workers) == 3 and all(worker.stopped for worker in workers)
+    assert not active and sync.conversion["completed"] == 6 and sync.conversion["failed"] == 0
+    assert all(row["format"] == fmt for row in rows(sync, item_id))
+    assert all(digest(sync.path(path)) == checksum for path, checksum in originals.items())
+    assert sync.setting("conversion_job") is None
+
+
+@pytest.mark.asyncio
+async def test_parallel_conversion_resumes_out_of_order_completion_without_reencoding(service):
+    sync, runner, clock = service
+    clock.value = clock.value.replace(hour=12)
+    item_id = add_item(sync, runner, 100, track(1), track(2))
+    await run_pass(sync, item_id)
+    sync.set_setting("format", "flac")
+    sync.conversion_workers = 2
+    completed_second = asyncio.Event()
+
+    async def hold_first(call):
+        if call["uri"] == uri("track", 1):
+            await asyncio.Event().wait()
+        completed_second.set()
+
+    runner.on_call = hold_first
+    sync.start_conversion()
+    await asyncio.wait_for(completed_second.wait(), 3)
+    job = sync.setting("conversion_job")
+    assert job["next"] == 0 and job["finished"] == [1] and job["completed"] == 1
+    assert rows(sync, item_id)[1]["format"] == "flac"
+    sync.task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sync.task
+    assert sync.setting("conversion_job")["finished"] == [1]
+    await sync.close()
+    runner.on_call = None
+    before = len(runner.calls)
+    restarted = SyncService(sync.state_dir, sync.music_dir, runner=runner,
+                            now=clock.now, clock=clock.time, sleeper=clock.sleep)
+    try:
+        restarted.ready = True
+        restarted.set_setting("format", "wav")
+        await convert_pass(restarted)
+        assert [call["uri"] for call in runner.calls[before:]] == [uri("track", 1)]
+        assert restarted.conversion["completed"] == 2 and restarted.conversion["failed"] == 0
+        assert all(row["format"] == "flac" for row in rows(restarted, item_id))
+        assert restarted.setting("conversion_job") is None
+    finally:
+        await restarted.close()
+
+
+@pytest.mark.asyncio
+async def test_parallel_conversion_shutdown_stops_all_workers_and_cleans_staging_before_close(service):
+    sync, runner, clock = service
+    clock.value = clock.value.replace(hour=12)
+    item_id = add_item(sync, runner, 100, track(1), track(2), track(3))
+    await run_pass(sync, item_id)
+    sync.set_setting("format", "wav")
+    sync.conversion_workers = 3
+    entered = asyncio.Event()
+    active, stopped = set(), set()
+
+    class Converter:
+        async def run(self, command, **kwargs):
+            active.add(self)
+            if len(active) == 3:
+                entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                active.remove(self)
+
+        async def stop(self):
+            assert not sync._closed
+            stopped.add(self)
+
+    sync.conversion_runner_factory = Converter
+    sync.start_conversion()
+    await asyncio.wait_for(entered.wait(), 3)
+    await sync.close()
+    assert len(stopped) == 3 and not active and sync._closed
+    assert not list((sync.music_dir / "Playlists").rglob(".spotisync-*"))
 
 
 @pytest.mark.asyncio
@@ -2602,7 +2836,7 @@ async def test_startup_resumes_local_conversion_before_saved_auth_probe_cooldown
     restarted = SyncService(sync.state_dir, sync.music_dir, runner=runner,
                             now=clock.now, clock=clock.time, sleeper=clock.sleep)
     try:
-        (restarted.state_dir / "credentials.json").write_text("{}")
+        (restarted.music_dir / ".spotisync-credentials.json").write_text("{}")
         restarted.set_setting("auth_valid", True)
         restarted.set_setting("server_cooldown", clock.time() + 3600)
         cooldown = asyncio.Event()
@@ -2942,7 +3176,7 @@ def version_row(sync, quality, number=1):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fmt", ["ogg", "mp3", "aac"])
+@pytest.mark.parametrize("fmt", ["ogg", "mp3", "aac", "wav", "flac"])
 async def test_quality_versions_regenerate_existing_format_and_switch_back_without_redownload(service, fmt):
     sync, runner, clock = service
     clock.value = clock.value.replace(hour=12)
@@ -3494,7 +3728,7 @@ def test_actual_nominal_inspection_rejects_mutagen_fallback_estimates(tmp_path, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fmt", ["ogg", "mp3", "aac"])
+@pytest.mark.parametrize("fmt", ["ogg", "mp3", "aac", "wav", "flac"])
 async def test_auto_320_reuses_actual_very_high_without_alias_files_network_or_reencoding(service, native_bitrates, fmt):
     sync, runner, clock = service
     clock.value = clock.value.replace(hour=12)

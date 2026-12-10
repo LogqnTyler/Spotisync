@@ -1,5 +1,6 @@
 """Offline protocol and integration checks against pinned upstream libraries."""
 
+import asyncio
 import base64
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
@@ -38,9 +39,12 @@ class WorkerTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.state = self.root / "state"
         self.state.mkdir()
+        self.music = self.root / "music"
+        self.music.mkdir()
+        self.music.chmod(0o755)
         self.staging = self.root / "stage"
         self.staging.mkdir()
-        self.api = worker.initialize(self.state, self.staging)
+        self.api = worker.initialize(self.state, self.staging, music_dir=self.music)
         from librespot.proto import Metadata_pb2 as md
         self.md = md
         self.track = md.Track(gid=bytes.fromhex("00" * 15 + "01"), name="Song", duration=1000,
@@ -76,13 +80,17 @@ class WorkerTest(unittest.TestCase):
         from zotify.config import Config
         self.assertEqual(Config.get_root_path(), self.staging)
         self.assertEqual(Config.get_root_podcast_path(), self.staging)
+        self.assertEqual(Config.Values["CREDENTIALS_LOCATION"], str(self.music / ".spotisync-credentials.json"))
+        self.assertEqual(Config.Values["API_CREDENTIALS_LOCATION"], str(self.music / ".spotisync-api_credentials.json"))
         self.assertEqual(Config.get_retry_attempts(), 0)
         self.assertFalse(Config.get_lyrics_to_file())
         self.assertFalse(Config.get_lyrics_to_metadata())
         self.assertFalse(Config.get_album_art_to_file())
         self.assertFalse(Config.get_export_m3u8())
         self.assertFalse(any(self.staging.iterdir()))
-        conf = worker._builder(self.state).conf
+        conf = worker._builder(self.music, state_dir=self.state).conf
+        self.assertEqual(conf.stored_credentials_file, str(self.music / ".spotisync-credentials.json"))
+        self.assertEqual(conf.cache_dir, str(self.state / "cache"))
         self.assertFalse(conf.cache_enabled)
         self.assertFalse(conf.store_credentials)
         self.assertFalse(conf.retry_on_chunk_error)
@@ -222,39 +230,138 @@ class WorkerTest(unittest.TestCase):
     def test_local_download_unavailable_without_auth(self):
         with patch.object(worker, "saved_session") as saved, self.assertRaises(worker.WorkerFailure) as caught:
             worker.execute({"command": "download", "state_dir": str(self.state),
+                            "music_dir": str(self.music),
                             "uri": "spotify:local:Artist:Album:Song:1", "output_dir": str(self.staging)}, lambda e: None)
         self.assertEqual(caught.exception.status, "unavailable")
         saved.assert_not_called()
 
     def test_saved_auth_never_falls_back(self):
+        for directory, name in ((self.state, "credentials.json"), (self.state, "api_credentials.json"),
+                                (self.music, "credentials.json")):
+            (directory / name).write_text(json.dumps(self.session.credentials()))
         with patch.object(worker, "authenticate") as auth, patch.object(worker, "_builder") as builder:
             with self.assertRaises(worker.WorkerFailure) as caught:
-                worker.execute({"command": "probe", "state_dir": str(self.state)}, lambda e: None)
+                worker.execute({"command": "probe", "state_dir": str(self.state),
+                                "music_dir": str(self.music)}, lambda e: None)
             self.assertEqual(caught.exception.status, "auth_required")
             auth.assert_not_called()
             builder.assert_not_called()
 
+    def test_online_commands_require_music_dir_before_side_effects(self):
+        for action, value in product(("auth", "probe", "metadata", "download"),
+                                     (None, "", " ", 123, [], "bad\0path")):
+            command = {"command": action, "state_dir": str(self.root / "unused-state"), "uri": URI,
+                       "output_dir": str(self.root / "unused-output")}
+            if value is not None:
+                command["music_dir"] = value
+            with (self.subTest(action=action, value=value), patch.object(worker, "initialize") as initialize,
+                  patch.object(worker, "authenticate") as auth, patch.object(worker, "saved_session") as saved,
+                  self.assertRaises(worker.WorkerFailure) as caught):
+                worker.execute(command, lambda e: self.fail(str(e)))
+            self.assertEqual(caught.exception.result(), {"status": "error", "message":
+                             "music_dir must be a nonempty filesystem path."})
+            for mock in (initialize, auth, saved):
+                mock.assert_not_called()
+            self.assertFalse((self.root / "unused-state").exists())
+            self.assertFalse((self.root / "unused-output").exists())
+
     def test_credentials_secure_and_saved_login(self):
-        worker._save_credentials(self.state, self.session)
-        path = self.state / "credentials.json"
+        worker._save_credentials(self.music, self.session)
+        path = self.music / ".spotisync-credentials.json"
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(list(self.state.iterdir()), [path])
+        self.assertEqual(list(self.music.iterdir()), [path])
+        self.assertFalse(list(self.state.iterdir()))
         with patch.object(worker, "_builder") as builder:
             builder.return_value.stored.return_value.create.return_value = self.session
-            self.assertIs(worker.saved_session(self.state), self.session)
+            path.chmod(0o644)
+            self.assertIs(worker.saved_session(self.music, state_dir=self.state), self.session)
+            builder.assert_called_once_with(self.music, state_dir=self.state)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             encoded = builder.return_value.stored.call_args.args[0]
             self.assertEqual(json.loads(base64.b64decode(encoded)), self.session.credentials())
 
+    def test_credentials_atomic_replacement_and_failure_cleanup(self):
+        path = self.music / ".spotisync-credentials.json"
+        path.write_text("previous credentials")
+        replace = os.replace
+
+        def atomic_replace(source, destination):
+            temporary = Path(source)
+            self.assertEqual(temporary.parent, self.music)
+            self.assertTrue(temporary.name.startswith(".spotisync-credentials-"))
+            self.assertEqual(temporary.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(temporary.read_text()), self.session.credentials())
+            self.assertEqual(path.read_text(), "previous credentials")
+            self.assertEqual(destination, path)
+            replace(source, destination)
+
+        with patch.object(worker.os, "replace", side_effect=atomic_replace) as replaced:
+            worker._save_credentials(self.music, self.session)
+        replaced.assert_called_once()
+        before = path.read_bytes()
+        for target in ("json.dump", "os.fsync", "os.replace"):
+            with (self.subTest(target=target), patch("spotisync.worker." + target, side_effect=OSError("secret")),
+                  self.assertRaises(OSError)):
+                worker._save_credentials(self.music, self.session)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(list(self.music.iterdir()), [path])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(list(self.state.iterdir()))
+        self.assertEqual(self.music.stat().st_mode & 0o777, 0o755)
+
+    def test_saved_credentials_reject_symlinks_and_nonregular_files(self):
+        target = self.root / "external-credentials.json"
+        target.write_text(json.dumps(self.session.credentials()))
+        target.chmod(0o644)
+        path = self.music / ".spotisync-credentials.json"
+        for destination in (target, self.root / "missing.json"):
+            path.symlink_to(destination)
+            with patch.object(worker, "_builder") as builder, self.assertRaises(worker.WorkerFailure) as caught:
+                worker.saved_session(self.music, state_dir=self.state)
+            self.assertEqual(caught.exception.status, "auth_required")
+            builder.assert_not_called()
+            self.assertTrue(path.is_symlink())
+            self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+            path.unlink()
+        for create in (path.mkdir, lambda: os.mkfifo(path)):
+            create()
+            descriptors = []
+            open_file = os.open
+
+            def capture_fd(*args, **kwargs):
+                fd = open_file(*args, **kwargs)
+                descriptors.append(fd)
+                return fd
+
+            with (patch.object(worker.os, "open", side_effect=capture_fd),
+                  patch.object(worker, "_builder") as builder, self.assertRaises(worker.WorkerFailure) as caught):
+                worker.saved_session(self.music, state_dir=self.state)
+            self.assertEqual(caught.exception.status, "auth_required")
+            builder.assert_not_called()
+            self.assertEqual(len(descriptors), 1)
+            with self.assertRaises(OSError):
+                os.fstat(descriptors[0])
+            if path.is_dir():
+                path.rmdir()
+            else:
+                path.unlink()
+
     def test_probe_closes_session(self):
-        with patch.object(worker, "saved_session", return_value=self.session):
-            result = worker.execute({"command": "probe", "state_dir": str(self.state)}, lambda e: None)
+        with patch.object(worker, "saved_session", return_value=self.session) as saved:
+            result = worker.execute({"command": "probe", "state_dir": str(self.state),
+                                     "music_dir": str(self.music)}, lambda e: None)
+        saved.assert_called_once_with(self.music, state_dir=self.state)
         self.assertEqual(result, {"status": "ok", "username": "user"})
         self.session.close.assert_called_once()
         self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.music.stat().st_mode & 0o777, 0o755)
+        self.assertFalse(list(self.state.iterdir()))
+        self.assertFalse(list(self.music.iterdir()))
 
     def test_download_quality_validation_protocol_before_account_or_filesystem_access(self):
         for quality in (None, "", "HIGH", "very-high", "high ", "320", 160, True, [], {"token": "secret"}):
             command = {"command": "download", "state_dir": str(self.state), "uri": URI,
+                       "music_dir": str(self.music),
                        "output_dir": str(self.staging), "format": "ogg", "quality": quality}
             stdout, stderr = io.StringIO(), io.StringIO()
             with (self.subTest(quality=quality), patch.object(worker, "initialize") as initialize,
@@ -276,6 +383,7 @@ class WorkerTest(unittest.TestCase):
 
         for quality in (None, "auto", "normal", "high", "very_high"):
             command = {"command": "download", "state_dir": str(self.state), "uri": URI,
+                       "music_dir": str(self.music),
                        "output_dir": str(self.staging), "format": "ogg"}
             if quality is not None:
                 command["quality"] = quality
@@ -285,7 +393,7 @@ class WorkerTest(unittest.TestCase):
                 self.assertEqual(worker.execute(command, lambda e: None), {"status": "ok", "quality": "high"})
             self.assertEqual(download.call_args.args[-2:], ("ogg", expected))
             self.assertEqual(Config.Values["DOWNLOAD_QUALITY"], expected)
-        worker.initialize(self.state, self.staging)
+        worker.initialize(self.state, self.staging, music_dir=self.music)
         self.assertEqual(Config.Values["DOWNLOAD_QUALITY"], "auto")
 
     def ap_response(self, addresses):
@@ -428,14 +536,15 @@ class WorkerTest(unittest.TestCase):
     def test_accesspoint_resolver_http_classification_in_execute(self):
         import requests
 
-        worker._save_credentials(self.state, self.session)
+        worker._save_credentials(self.music, self.session)
         for code, status in ((429, "blocked"), (401, "auth_required"), (403, "blocked"), (500, "error")):
             response = self.ap_response(["first.invalid:443"])
             response.status_code = code
             response.headers["Retry-After"] = "19"
             with (self.subTest(code=code), patch.object(requests.sessions.Session, "send", return_value=response) as send,
                   patch.object(socket, "create_connection") as connect, self.assertRaises(worker.WorkerFailure) as caught):
-                worker.execute({"command": "probe", "state_dir": str(self.state)}, lambda e: None)
+                worker.execute({"command": "probe", "state_dir": str(self.state),
+                                "music_dir": str(self.music)}, lambda e: None)
             self.assertEqual(caught.exception.status, status)
             if code == 429:
                 self.assertEqual(caught.exception.retry_after, 19)
@@ -447,7 +556,7 @@ class WorkerTest(unittest.TestCase):
         from librespot.core import Session
         from librespot.proto.Keyexchange_pb2 import APLoginFailed, ErrorCode
 
-        worker._save_credentials(self.state, self.session)
+        worker._save_credentials(self.music, self.session)
         rejection = Session.SpotifyAuthenticationException(APLoginFailed(error_code=ErrorCode.BadCredentials))
 
         def reject(session, credentials):
@@ -459,7 +568,8 @@ class WorkerTest(unittest.TestCase):
               patch.object(socket, "create_connection", return_value=sock) as connect,
               patch.object(Session, "connect"), patch.object(Session, "authenticate", autospec=True, side_effect=reject) as auth,
               self.assertRaises(worker.WorkerFailure) as caught):
-            worker.execute({"command": "probe", "state_dir": str(self.state)}, lambda e: None)
+            worker.execute({"command": "probe", "state_dir": str(self.state),
+                            "music_dir": str(self.music)}, lambda e: None)
         self.assertEqual(caught.exception.status, "auth_required")
         resolver.assert_called_once()
         connect.assert_called_once()
@@ -472,10 +582,11 @@ class WorkerTest(unittest.TestCase):
         original_create = Session.ConnectionHolder.create
         for action in ("auth", "probe", "metadata", "download"):
             command = {"command": action, "state_dir": str(self.state), "uri": URI,
+                       "music_dir": str(self.music),
                        "output_dir": str(self.staging)}
             sock = MagicMock()
 
-            def session(*args):
+            def session(*args, **kwargs):
                 self.session.connection = Session.ConnectionHolder.create(ApResolver.get_random_accesspoint(), None)
                 return self.session
 
@@ -529,6 +640,7 @@ class WorkerTest(unittest.TestCase):
         (self.staging / "existing").touch()
         with patch.object(worker, "saved_session") as saved, self.assertRaises(worker.WorkerFailure):
             worker.execute({"command": "download", "uri": URI, "state_dir": str(self.state),
+                            "music_dir": str(self.music),
                             "output_dir": str(self.staging)}, lambda e: None)
         saved.assert_not_called()
 
@@ -605,7 +717,8 @@ def third():
         self.assertNotIn("secret", stdout.getvalue() + stderr.getvalue())
 
     def test_cli_invalid_and_missing_auth(self):
-        for payload, status in (("not json", "error"), (json.dumps({"command": "probe", "state_dir": str(self.state)}), "auth_required")):
+        for payload, status in (("not json", "error"), (json.dumps({"command": "probe", "state_dir": str(self.state),
+                                                                "music_dir": str(self.music)}), "auth_required")):
             result = subprocess.run([sys.executable, "-m", "spotisync.worker"], input=payload,
                                     capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0)
@@ -640,7 +753,7 @@ def third():
 
         def authenticate():
             try:
-                result.append(worker.authenticate(self.state, emit))
+                result.append(worker.authenticate(self.music, emit, state_dir=self.state))
             except BaseException as exc:
                 errors.append(exc)
 
@@ -673,6 +786,12 @@ def third():
             self.assertLessEqual(len(verifiers[0]), 128)
             challenge = base64.urlsafe_b64encode(hashlib.sha256(verifiers[0].encode()).digest()).decode().rstrip("=")
             self.assertEqual(params["code_challenge"], [challenge])
+            builder.assert_called_once_with(self.music, state_dir=self.state)
+            path = self.music / ".spotisync-credentials.json"
+            self.assertEqual(json.loads(path.read_text()), self.session.credentials())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(self.music.iterdir()), [path])
+            self.assertFalse(list(self.state.iterdir()))
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg/ffprobe required")
     def test_real_download_formats_and_embedded_metadata(self):
@@ -704,7 +823,7 @@ def third():
         from zotify.config import Zotify
 
         dates = (({}, "2024"), ({"month": 3}, "2024-03"), ({"month": 3, "day": 7}, "2024-03-07"))
-        for fmt, (fields, canonical_date) in product(("ogg", "mp3", "aac"), dates):
+        for fmt, (fields, canonical_date) in product(("ogg", "mp3", "aac", "wav", "flac"), dates):
             with self.subTest(fmt=fmt, date=canonical_date):
                 self.album.date.Clear()
                 self.album.date.year = 2024
@@ -712,7 +831,7 @@ def third():
                     setattr(self.album.date, key, value)
                 staging = self.root / (fmt + canonical_date)
                 staging.mkdir()
-                api = worker.initialize(self.state, staging, fmt)
+                api = worker.initialize(self.state, staging, fmt, music_dir=self.music)
                 stream = io.BytesIO(content)
                 self.session.content_feeder().load_track.return_value = SimpleNamespace(
                     input_stream=SimpleNamespace(size=len(content), stream=lambda: stream))
@@ -720,7 +839,7 @@ def third():
                       patch.object(worker, "_verify_file", wraps=worker._verify_file) as verify):
                     result = worker.download_result(self.session, api, URI, staging, fmt)
                 self.assertEqual(result["status"], "ok")
-                self.assertEqual(result["filename"], TRACK_ID + {"ogg": ".ogg", "mp3": ".mp3", "aac": ".m4a"}[fmt])
+                self.assertEqual(result["filename"], TRACK_ID + {"ogg": ".ogg", "mp3": ".mp3", "aac": ".m4a", "wav": ".wav", "flac": ".flac"}[fmt])
                 self.assertEqual([p.name for p in staging.iterdir()], [result["filename"]])
                 self.assertEqual(self.session.content_feeder().load_track.call_args.args[0].gid, alternative.gid)
                 from music_tag import load_file
@@ -735,32 +854,32 @@ def third():
                 self.assertEqual(expected[0]["year"], "2024")
                 self.assertEqual(expected[2]["date"], canonical_date)
                 self.assertEqual(tags["isrc"].value, "USABC2400001")
-                if fmt != "ogg":
+                if fmt not in {"ogg", "flac"}:
                     self.assertEqual(tags["year"].value, 2024)
                 custom = tagger_class(path)
                 for key, values in {"date": [canonical_date], "copyright": ["Copyright", "Second Copyright"],
                                     "isrc": ["USABC2400001"], "ean": ["0123456789012"],
                                     "upc": ["012345678901"], "popularity": ["0"], "explicit": ["false"]}.items():
-                    physical_key = ("TXXX:" + key.upper() if fmt == "mp3" else
+                    physical_key = ("TXXX:" + key.upper() if fmt in {"mp3", "wav"} else
                                     "----:com.apple.iTunes:" + key if fmt == "aac" else key)
                     self.assertEqual(custom._get_raw(physical_key), values)
-                metadata_key = ("TXXX:SPOTIFY_METADATA" if fmt == "mp3" else
+                metadata_key = ("TXXX:SPOTIFY_METADATA" if fmt in {"mp3", "wav"} else
                                 "----:com.apple.iTunes:spotify_metadata" if fmt == "aac" else "spotify_metadata")
                 descriptive = json.loads(custom._get_raw(metadata_key)[0])
                 self.assertEqual(descriptive["album"]["date"], {"year": 2024, **fields})
                 self.assertEqual(descriptive["popularity"], 0)
                 self.assertEqual(descriptive["album"]["copyright"],
                                  [{"text": "Copyright"}, {"text": "Second Copyright"}])
-                if fmt == "mp3":
+                if fmt in {"mp3", "wav"}:
                     self.assertEqual(tags.mfile.tags["TPE1"].text, ["Artist", "Guest Artist"])
                     self.assertEqual(tags.mfile.tags["TPE2"].text, ["Artist", "Album Guest"])
                     self.assertEqual(tags.mfile.tags["TCON"].text, ["Genre", "Second Genre"])
 
                 # Same year is insufficient: the complete custom date must still match.
-                date_key = ("TXXX:DATE" if fmt == "mp3" else
+                date_key = ("TXXX:DATE" if fmt in {"mp3", "wav"} else
                             "----:com.apple.iTunes:date" if fmt == "aac" else "date")
                 original_date = tags.mfile.tags[date_key]
-                if fmt == "mp3":
+                if fmt in {"mp3", "wav"}:
                     from mutagen.id3 import TXXX
                     tags.mfile.tags[date_key] = TXXX(encoding=3, desc="DATE", text=["2024-12-31"])
                 elif fmt == "aac":
@@ -818,7 +937,7 @@ def third():
             input_stream=SimpleNamespace(size=len(content), stream=lambda: stream))
         original_dir = self.root / ("original-" + date)
         original_dir.mkdir()
-        api = worker.initialize(self.state, original_dir, "ogg")
+        api = worker.initialize(self.state, original_dir, "ogg", music_dir=self.music)
         from zotify.config import Zotify
         from mutagen.oggvorbis import OggVorbis
 
@@ -860,7 +979,7 @@ def third():
             source_inode = source.stat().st_ino
             source_tags = Tagger(source)
             original_custom = dict(source_tags.file_tags.mfile.tags)
-            for fmt in ("ogg", "mp3", "aac"):
+            for fmt in ("ogg", "mp3", "aac", "wav", "flac"):
                 output = self.root / ("playback-" + fmt + date)
                 with (self.subTest(fmt=fmt, date=date),
                       patch.object(worker, "saved_session", side_effect=AssertionError("auth forbidden")),
@@ -887,6 +1006,7 @@ def third():
                 self.assertNotEqual(path.stat().st_ino, source_inode)
                 self.assertEqual(source.stat().st_mode & 0o777, 0o444)
                 self.assertFalse(list(self.state.iterdir()))
+                self.assertFalse(list(self.music.iterdir()))
                 self.assertEqual(verify.call_count, 2)
                 self.assertNotIn("quality", result)
                 from zotify.config import Config
@@ -905,10 +1025,10 @@ def third():
                                  [art.data for art in source_tags.file_tags["artwork"].values])
                 actual = Tagger(path)
                 for key, values in custom.items():
-                    physical = ("TXXX:" + key.upper() if fmt == "mp3" else
+                    physical = ("TXXX:" + key.upper() if fmt in {"mp3", "wav"} else
                                 "----:com.apple.iTunes:" + key if fmt == "aac" else key)
                     stored = actual.file_tags.mfile.tags[physical]
-                    on_disk = (stored.text if fmt == "mp3" else
+                    on_disk = (stored.text if fmt in {"mp3", "wav"} else
                                [v.decode("utf-8") for v in stored] if fmt == "aac" else stored)
                     self.assertEqual(on_disk, values, key)
                 encodes = [call.args[0] for call in run.call_args_list if "-c:a" in call.args[0]]
@@ -916,16 +1036,55 @@ def third():
                 if fmt == "ogg":
                     self.assertEqual(path.read_bytes(), before)
                 else:
-                    self.assertEqual(tags["year"].value, 2024)
+                    if fmt != "flac":
+                        self.assertEqual(tags["year"].value, 2024)
                     args = encodes[0]
                     self.assertEqual(args[args.index("-i") + 1], str(source))
                     self.assertEqual(args[args.index("-map") + 1], "0:a")
                     self.assertEqual(args[args.index("-map_metadata") + 1], "-1")
-                    self.assertEqual(args[args.index("-b:a") + 1], "160000")
-                if fmt == "mp3":
+                    if fmt in {"wav", "flac"}:
+                        self.assertNotIn("-b:a", args)
+                        probe = json.loads(real_run(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(path)],
+                                                    capture_output=True, check=True).stdout)
+                        audio = next(stream for stream in probe["streams"] if stream["codec_type"] == "audio")
+                        self.assertEqual(audio["codec_name"], "pcm_s16le" if fmt == "wav" else "flac")
+                        self.assertEqual(int(audio["bits_per_raw_sample"] if fmt == "flac" else audio["bits_per_sample"]), 16)
+                        source_probe = json.loads(real_run(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(source)],
+                                                           capture_output=True, check=True).stdout)
+                        original_audio = next(stream for stream in source_probe["streams"] if stream["codec_type"] == "audio")
+                        for field in ("sample_rate", "channels"):
+                            self.assertEqual(audio[field], original_audio[field])
+                        pcm = lambda file: real_run(["ffmpeg", "-v", "error", "-i", str(file), "-map", "0:a:0",
+                                                     "-c:a", "pcm_s16le", "-f", "s16le", "-"],
+                                                    capture_output=True, check=True).stdout
+                        self.assertEqual(pcm(path), pcm(source))
+                    else:
+                        self.assertEqual(args[args.index("-b:a") + 1], "160000")
+                if fmt in {"mp3", "wav"}:
                     self.assertEqual(tags.mfile.tags["TPE1"].text, original_custom["artist"])
                     self.assertEqual(tags.mfile.tags["TPE2"].text, original_custom["albumartist"])
                     self.assertEqual(tags.mfile.tags["TCON"].text, original_custom["genre"])
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg/ffprobe required")
+    def test_real_independent_worker_processes_convert_wav_and_flac_concurrently(self):
+        from spotisync.core import WorkerRunner
+
+        source = self.canonical_original()
+        before = source.read_bytes()
+        runners = [WorkerRunner(self.state, self.music) for _ in range(2)]
+
+        async def convert():
+            return await asyncio.gather(*(runner.run("convert", uri=URI, source_path=str(source),
+                output_dir=str(self.root / ("parallel-" + fmt)), format=fmt)
+                for runner, fmt in zip(runners, ("wav", "flac"))))
+
+        results = asyncio.run(convert())
+        for result, fmt in zip(results, ("wav", "flac")):
+            self.assertEqual(result["status"], "ok", result)
+            self.assertEqual(result["filename"], TRACK_ID + "." + fmt)
+            self.assertTrue((self.root / ("parallel-" + fmt) / result["filename"]).is_file())
+        self.assertTrue(all(runner.process is None for runner in runners))
+        self.assertEqual(source.read_bytes(), before)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg/ffprobe required")
     def test_convert_uri_optional_and_protocol(self):
@@ -971,7 +1130,7 @@ def third():
             self.assertNotIn("secret", caught.exception.message)
             self.assertFalse(list(output.iterdir()))
             saved.assert_not_called()
-        for extra in ({"source_path": "relative.ogg"}, {"format": "flac"}, {"uri": "spotify:album:" + ALBUM_ID}):
+        for extra in ({"source_path": "relative.ogg"}, {"format": "aiff"}, {"uri": "spotify:album:" + ALBUM_ID}):
             with self.subTest(extra=extra), self.assertRaises(worker.WorkerFailure):
                 worker.execute(self.convert_command(source, self.root / "invalid-command", **extra), lambda e: None)
         occupied = self.root / "occupied"
@@ -982,7 +1141,7 @@ def third():
             worker.execute(self.convert_command(source, occupied), lambda e: None)
         self.assertEqual(sentinel.read_bytes(), b"keep existing")
         # Exclusive output creation must not unlink a file created after staging validation.
-        worker.initialize(self.state, occupied)
+        worker.initialize(self.state, occupied, music_dir=self.music)
         with self.assertRaises(worker.WorkerFailure):
             worker.convert_result(source, occupied, "ogg", URI)
         self.assertEqual(sentinel.read_bytes(), b"keep existing")
@@ -1021,7 +1180,7 @@ def third():
             source.chmod(0o444)
             before = source.read_bytes()
             inode = source.stat().st_ino
-            for fmt, requested in product(("ogg", "mp3", "aac"), (True, False)):
+            for fmt, requested in product(("ogg", "mp3", "aac", "wav", "flac"), (True, False)):
                 output = self.root / f"reject-{name}-{fmt}-{requested}"
                 extra = {"uri": URI} if requested else {}
                 with (self.subTest(case=name, fmt=fmt, requested=requested),
@@ -1061,7 +1220,7 @@ def third():
         source = self.canonical_original()
         self.assertEqual(self.session.content_feeder().load_track.call_args.args[0].gid, alternative.gid)
         before = source.read_bytes()
-        for fmt in ("ogg", "mp3", "aac"):
+        for fmt in ("ogg", "mp3", "aac", "wav", "flac"):
             output = self.root / ("relinked-" + fmt)
             with self.subTest(fmt=fmt), patch.object(worker, "saved_session", side_effect=AssertionError("auth forbidden")):
                 result = worker.execute(self.convert_command(source, output, fmt, uri=URI), lambda e: None)
@@ -1070,7 +1229,7 @@ def third():
             tags = Tagger(output / result["filename"])
             for key, values in {"uri": [URI], "trackid": [TRACK_ID],
                                 "spotify_metadata": Tagger(source)._get_raw("spotify_metadata")}.items():
-                physical = ("TXXX:" + key.upper() if fmt == "mp3" else
+                physical = ("TXXX:" + key.upper() if fmt in {"mp3", "wav"} else
                             "----:com.apple.iTunes:" + key if fmt == "aac" else key)
                 self.assertEqual(tags._get_raw(physical), values)
             self.assertEqual(source.read_bytes(), before)
@@ -1106,16 +1265,16 @@ def third():
         before = source.read_bytes()
         real_verify = worker._verify_file
         real_run = subprocess.run
-        for fmt, corruption in product(("ogg", "mp3", "aac"),
+        for fmt, corruption in product(("ogg", "mp3", "aac", "wav", "flac"),
                                        ("title", "artist", "genre", "custom", "artwork", "codec", "duration")):
             output = self.root / (fmt + "-corrupt-" + corruption)
 
             def verify(path, output_format, track, expected, tagger_class):
                 if path != source:
                     if corruption == "codec":
-                        replacement = self.root / "wrong-codec.wav"
+                        replacement = self.root / "wrong-codec.ogg"
                         real_run(["ffmpeg", "-v", "error", "-i", str(source), "-map", "0:a",
-                                  "-c:a", "pcm_s16le", "-y", str(replacement)],
+                                  "-c:a", "libopus", "-y", str(replacement)],
                                  check=True, capture_output=True)
                         shutil.copyfile(replacement, path)
                     elif corruption != "duration":
@@ -1124,11 +1283,12 @@ def third():
                             with worker._tag_scope():
                                 tags._set_custom("custom_text", ["first", "changed"])
                         elif corruption == "artwork":
-                            physical = {"ogg": "metadata_block_picture", "mp3": "APIC", "aac": "covr"}[fmt]
-                            if fmt == "mp3":
-                                tags.file_tags.mfile.tags.delall(physical)
+                            if fmt == "flac":
+                                tags.file_tags.mfile.clear_pictures()
+                            elif fmt in {"mp3", "wav"}:
+                                tags.file_tags.mfile.tags.delall("APIC")
                             else:
-                                del tags.file_tags.mfile.tags[physical]
+                                del tags.file_tags.mfile.tags["covr" if fmt == "aac" else "metadata_block_picture"]
                         else:
                             with worker._tag_scope():
                                 tags.file_tags[{"title": "tracktitle"}.get(corruption, corruption)] = "changed"
@@ -1377,7 +1537,7 @@ def third():
         for fmt, (account, quality, actual) in product(("ogg", "mp3", "aac"), cases):
             self.session.get_user_attribute.return_value = account
             self.session.content_feeder().load_track.reset_mock()
-            api = worker.initialize(self.state, self.staging, fmt, quality)
+            api = worker.initialize(self.state, self.staging, fmt, quality, music_dir=self.music)
             destination = self.staging / (TRACK_ID + {"ogg": ".ogg", "mp3": ".mp3", "aac": ".m4a"}[fmt])
 
             def download(track, parent_stack):
@@ -1460,7 +1620,7 @@ def third():
             load = self.session.content_feeder().load_track
             load.reset_mock()
             load.side_effect = [RuntimeError("Failed fetching audio key! secret"), SimpleNamespace(input_stream=object())]
-            api = worker.initialize(self.state, self.staging, "ogg", quality)
+            api = worker.initialize(self.state, self.staging, "ogg", quality, music_dir=self.music)
 
             def download(track, parent_stack):
                 track.fetch_stream()
@@ -1541,21 +1701,21 @@ def third():
         from librespot.core import Session
         from librespot.proto.Keyexchange_pb2 import APLoginFailed, ErrorCode
 
-        worker._save_credentials(self.state, self.session)
+        worker._save_credentials(self.music, self.session)
         with patch.object(worker, "_builder") as builder, self.assertRaises(worker.WorkerFailure) as caught:
             builder.return_value.stored.return_value.create.side_effect = Session.SpotifyAuthenticationException(
                 APLoginFailed(error_code=ErrorCode.BadCredentials))
-            worker.saved_session(self.state)
+            worker.saved_session(self.music, state_dir=self.state)
         self.assertEqual(caught.exception.status, "auth_required")
         for credentials in ([], {}, {"username": "user", "type": "AUTHENTICATION_STORED_SPOTIFY_CREDENTIALS", "credentials": "not base64"}):
             with patch.object(worker.json, "loads", return_value=credentials), self.assertRaises(worker.WorkerFailure) as caught:
-                worker.saved_session(self.state)
+                worker.saved_session(self.music, state_dir=self.state)
             self.assertEqual(caught.exception.status, "auth_required")
 
     def test_fresh_subprocess_has_no_home_music_or_config_side_effects(self):
         home = self.root / "home"
         home.mkdir()
-        command = {"command": "probe", "state_dir": str(self.state)}
+        command = {"command": "probe", "state_dir": str(self.state), "music_dir": str(self.music)}
         result = subprocess.run([sys.executable, "-m", "spotisync.worker"], input=json.dumps(command),
                                 capture_output=True, text=True, timeout=20, env={**os.environ, "HOME": str(home)})
         self.assertEqual(json.loads(result.stdout)["status"], "auth_required")
@@ -1854,7 +2014,7 @@ def third():
 
         def authenticate():
             try:
-                results.append(worker.authenticate(self.state, events.append))
+                results.append(worker.authenticate(self.music, events.append, state_dir=self.state))
             except BaseException as exc:
                 errors.append(exc)
 
@@ -1885,7 +2045,7 @@ def third():
 
         def authenticate():
             try:
-                worker.authenticate(self.state, events.append)
+                worker.authenticate(self.music, events.append, state_dir=self.state)
             except BaseException as exc:
                 errors.append(exc)
 
@@ -1920,12 +2080,12 @@ def third():
             with (self.subTest(address=address), self.oauth_listener() as listener,
                   patch.dict(os.environ, {"SPOTISYNC_OAUTH_BIND": address}), patch.object(worker, "AUTH_TIMEOUT", 0),
                   self.assertRaises(worker.WorkerFailure)):
-                worker.authenticate(self.state, events.append)
+                worker.authenticate(self.music, events.append, state_dir=self.state)
             self.assertEqual(listener.addresses[-1], (address, 4381))
             self.assertNotEqual(listener.port, 4381)
             self.assertEqual(parse_qs(urlsplit(events[0]["url"]).query)["redirect_uri"], ["http://127.0.0.1:4381/login"])
         with patch.dict(os.environ, {"SPOTISYNC_OAUTH_BIND": "192.0.2.1"}), self.assertRaises(worker.WorkerFailure):
-            worker.authenticate(self.state, lambda event: None)
+            worker.authenticate(self.music, lambda event: None, state_dir=self.state)
 
 
 if __name__ == "__main__":

@@ -19,6 +19,9 @@
   let pollTimer = null;
   let authAttempt = null;
   let conversionErrorSignature = null;
+  let driveSettingsSignature = null;
+  let driveErrorSignature = null;
+  let driveAuthAttempt = null;
 
   function text(node, value) {
     const next = value == null ? "" : String(value);
@@ -198,7 +201,9 @@
   function renderControls() {
     const ready = Boolean(state);
     const account = state?.account;
-    const running = Boolean(state?.sync?.running) || pending.has("convert");
+    const drive = state?.drive;
+    const driveRunning = Boolean(drive?.running || drive?.connecting) || pending.has("drive-sync");
+    const running = Boolean(state?.sync?.running) || pending.has("convert") || driveRunning;
     const converting = Boolean(state?.conversion?.running);
     const accountBusy = pending.has("connect") || pending.has("disconnect") || Boolean(account?.connecting);
     const settingsBusy = pending.has("format") || pending.has("quality");
@@ -206,12 +211,12 @@
     $("source-uri").disabled = !ready || pending.has("add");
     $("add-button").disabled = !ready || pending.has("add");
     text($("add-button"), pending.has("add") ? "Adding..." : "Add source");
-    $("connect-button").disabled = !ready || accountBusy || converting || pending.has("convert");
+    $("connect-button").disabled = !ready || accountBusy || converting || pending.has("convert") || driveRunning;
     text($("connect-button"), pending.has("connect") || account?.connecting ? "Connecting..." : account?.connected ? "Reconnect" : "Connect Spotify");
     $("disconnect-button").hidden = !account?.connected;
-    $("disconnect-button").disabled = accountBusy || converting || pending.has("convert");
+    $("disconnect-button").disabled = accountBusy || converting || pending.has("convert") || driveRunning;
     text($("disconnect-button"), pending.has("disconnect") ? "Disconnecting..." : "Disconnect");
-    $("empty-connect-button").disabled = !ready || accountBusy;
+    $("empty-connect-button").disabled = !ready || accountBusy || driveRunning;
     text($("empty-connect-button"), accountBusy ? "Connecting..." : "Connect Spotify");
     $("sync-all-button").disabled = !ready || !account?.connected || accountBusy || running || removing || settingsBusy || pending.has("sync") || !state?.items.length;
     text($("sync-all-button"), pending.has("sync") ? "Starting..." : running ? "Syncing..." : "Sync all");
@@ -219,6 +224,15 @@
     $("quality-select").disabled = !ready || settingsBusy || converting || pending.has("convert");
     $("convert-button").disabled = !ready || running || accountBusy || removing || settingsBusy || pending.has("sync") || !state?.items.some((item) => count(item.downloaded_count) > 0);
     text($("convert-button"), converting ? "Converting..." : pending.has("convert") ? "Starting..." : "Convert existing songs");
+    const driveBusy = driveRunning || pending.has("drive-connect") || pending.has("drive-disconnect") || pending.has("drive-settings");
+    for (const id of ["drive-client-id", "drive-client-secret", "drive-client-json", "drive-auto-sync", "drive-save-button", "drive-switch-button"]) $(id).disabled = !ready || driveBusy;
+    $("drive-connect-button").disabled = !ready || driveBusy || running || accountBusy;
+    text($("drive-connect-button"), drive?.connecting || pending.has("drive-connect") ? "Connecting..." : drive?.connected ? "Reconnect Drive" : "Connect Drive");
+    $("drive-sync-button").hidden = !drive?.connected;
+    $("drive-sync-button").disabled = !ready || driveBusy || running || accountBusy || pending.has("sync") || pending.has("convert");
+    text($("drive-sync-button"), drive?.running ? "Uploading..." : "Sync now");
+    $("drive-disconnect-button").hidden = !drive?.connected && !drive?.connecting;
+    $("drive-disconnect-button").disabled = drive?.running || pending.has("drive-disconnect") || pending.has("drive-connect");
     for (const [id, row] of rows) {
       row.sync.disabled = !account?.connected || accountBusy || running || removing || settingsBusy || pending.has("sync");
       text(row.sync, pending.has("sync") && pending.has(`sync:${id}`) ? "Starting..." : "Sync");
@@ -393,6 +407,7 @@
     $("conversion-status").classList.toggle("is-error", count(conversion?.failed) > 0);
     text($("conversion-status"), showConversion ? [
       `${readable(conversion.format)}: ${count(conversion.completed) + count(conversion.failed) + count(conversion.skipped)} / ${count(conversion.total)} processed`,
+      conversion.running && conversion.workers > 1 ? `${count(conversion.active)} active / ${count(conversion.workers)} workers` : null,
       count(conversion.failed) ? `${count(conversion.failed)} failed` : null,
       count(conversion.skipped) ? `${count(conversion.skipped)} skipped` : null,
       conversion.current_track,
@@ -409,7 +424,72 @@
       }));
     }
     $("conversion-details").hidden = !conversionErrors.length;
+    renderDrive();
     renderControls();
+  }
+
+  function renderDrive() {
+    const drive = state.drive || {};
+    text($("drive-account-status"), drive.connected ? `Connected${drive.username ? ` as ${drive.username}` : " to Google Drive"}` : "Connect Google Drive to back up your music.");
+    text($("drive-redirect-uri"), drive.redirect_uri || "http://127.0.0.1:8000/api/drive/callback");
+    const signature = JSON.stringify([drive.client_id, drive.auto_sync]);
+    if (signature !== driveSettingsSignature) {
+      $("drive-client-id").value = drive.client_id || "";
+      $("drive-auto-sync").checked = drive.auto_sync !== false;
+      if (driveSettingsSignature === null) $("drive-setup").open = !drive.configured;
+      driveSettingsSignature = signature;
+    }
+    $("drive-client-secret").placeholder = drive.configured ? "Saved; leave blank to keep current secret" : "Enter your Google app secret";
+    if (drive.auth_url) acceptDriveAuthUrl(drive.auth_url);
+    if (!drive.connecting && !pending.has("drive-connect")) {
+      $("drive-auth-link").hidden = true;
+      $("drive-auth-link").removeAttribute("href");
+      if (driveAuthAttempt && !driveAuthAttempt.opened) {
+        try { driveAuthAttempt.popup?.close(); } catch { /* The tab may already be closed. */ }
+      }
+      driveAuthAttempt = null;
+    }
+    const folderUrl = /^https:\/\/drive\.google\.com\/drive\/folders\/[A-Za-z0-9_-]+$/.test(drive.folder_url || "") ? drive.folder_url : null;
+    $("drive-folder-link").hidden = !folderUrl;
+    if (folderUrl) $("drive-folder-link").href = folderUrl;
+    else $("drive-folder-link").removeAttribute("href");
+    text($("drive-sync-status"), [drive.running || count(drive.total) ? `${count(drive.completed)} / ${count(drive.total)} files processed; ${count(drive.uploaded)} uploaded, ${count(drive.unchanged)} unchanged` : null,
+      count(drive.failed) ? `${count(drive.failed)} failed` : null, drive.current_file, drive.message].filter(Boolean).join(" / "));
+    $("drive-sync-status").classList.toggle("is-error", count(drive.failed) > 0);
+    text($("drive-last-sync"), drive.last_sync ? `Last successful upload: ${dateLabel(drive.last_sync)}` : "");
+    $("drive-last-sync").hidden = !drive.last_sync;
+    const errors = drive.errors || [];
+    const errorSignature = JSON.stringify(errors);
+    if (errorSignature !== driveErrorSignature) {
+      driveErrorSignature = errorSignature;
+      $("drive-errors").replaceChildren(...errors.map((error) => {
+        const entry = element("li");
+        entry.append(element("strong", "", error.name), element("p", "", error.message));
+        return entry;
+      }));
+    }
+    $("drive-error-details").hidden = !errors.length;
+  }
+
+  async function saveDriveSettings() {
+    const result = await api("/api/drive/settings", "PUT", {
+      client_id: $("drive-client-id").value.trim(), client_secret: $("drive-client-secret").value,
+      auto_sync: $("drive-auto-sync").checked,
+    });
+    $("drive-client-secret").value = "";
+    return result;
+  }
+
+  function acceptDriveAuthUrl(value) {
+    let url;
+    try { url = new URL(value); } catch { return; }
+    if (url.origin !== "https://accounts.google.com" || url.username || url.password || url.pathname !== "/o/oauth2/v2/auth") return;
+    $("drive-auth-link").href = url.href;
+    $("drive-auth-link").hidden = false;
+    if (driveAuthAttempt && !driveAuthAttempt.opened) {
+      driveAuthAttempt.opened = true;
+      try { if (driveAuthAttempt.popup && !driveAuthAttempt.popup.closed) driveAuthAttempt.popup.location.replace(url.href); } catch { /* Use the visible link. */ }
+    }
   }
 
   function refreshState() {
@@ -485,7 +565,7 @@
   }
 
   function startSync(itemId) {
-    if (!state?.account.connected || state.account.connecting || state.sync.running || pending.has("sync") || pending.has("format") || pending.has("quality") || pending.has("connect") || pending.has("disconnect") || [...pending].some((key) => key.startsWith("remove:"))) return;
+    if (!state?.account.connected || state.account.connecting || state.sync.running || state.drive?.running || pending.has("sync") || pending.has("format") || pending.has("quality") || pending.has("connect") || pending.has("disconnect") || [...pending].some((key) => key.startsWith("remove:"))) return;
     const perItem = itemId !== undefined;
     if (perItem) pending.add(`sync:${itemId}`);
     runAction("sync", async () => {
@@ -529,7 +609,7 @@
   $("sync-all-button").addEventListener("click", () => startSync());
   $("convert-button").addEventListener("click", () => {
     if (!state || state.sync.running || pending.has("convert") || pending.has("format") || pending.has("quality") || pending.has("sync")) return;
-    const target = ({ ogg: "original Ogg", mp3: "MP3", aac: "AAC/M4A" })[state.settings.format];
+    const target = ({ ogg: "original Ogg", mp3: "MP3", aac: "AAC/M4A", wav: "WAV (16-bit PCM)", flac: "FLAC (16-bit lossless)" })[state.settings.format];
     if (!window.confirm(`Convert successfully downloaded songs to ${target} using saved Ogg originals only? No Spotify downloads will be started. Missing originals or source qualities are skipped; use Sync to fetch them. Verified outputs replace previous outputs; originals are kept.`)) return;
     runAction("convert", async () => {
       await api("/api/convert", "POST", {});
@@ -559,6 +639,65 @@
         feedback("action-feedback", "Spotify source quality saved. Existing songs update on next sync; saved Ogg quality versions are reused.");
       } catch (error) { select.value = previous; throw error; }
     }).finally(() => { select.value = state.settings.quality || "auto"; });
+  });
+  $("drive-settings-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    runAction("drive-settings", async () => {
+      await saveDriveSettings();
+      feedback("drive-feedback", "Drive settings saved.");
+    }, "drive-feedback");
+  });
+  function connectDrive(newAccount = false) {
+    if (!state || pending.has("drive-connect") || state.drive?.connecting) return;
+    if (!$("drive-settings-form").checkValidity()) {
+      $("drive-setup").open = true;
+      $("drive-settings-form").reportValidity();
+      return;
+    }
+    let popup = null;
+    try {
+      popup = window.open("about:blank", "_blank");
+      if (popup) {
+        popup.opener = null;
+        popup.document.title = "Connecting to Google Drive";
+        popup.document.body.textContent = "Checking your Google Drive connection.";
+      }
+    } catch { /* A visible authorization link handles blocked popups. */ }
+    driveAuthAttempt = { popup, opened: false };
+    runAction("drive-connect", async () => {
+      try {
+        await saveDriveSettings();
+        const result = await api("/api/drive/connect", "POST", { new_account: newAccount });
+        if (result.url) acceptDriveAuthUrl(result.url);
+        feedback("drive-feedback", result.url ? "Choose your Google account in the opened tab, or use the authorization link." : "Checking the saved Google connection...");
+      } catch (error) {
+        try { popup?.close(); } catch { /* The tab may already be closed. */ }
+        throw error;
+      }
+    }, "drive-feedback");
+  }
+  $("drive-connect-button").addEventListener("click", () => connectDrive());
+  $("drive-switch-button").addEventListener("click", () => connectDrive(true));
+  $("drive-sync-button").addEventListener("click", () => runAction("drive-sync", async () => {
+    await api("/api/drive/sync", "POST", {});
+  }, "drive-feedback"));
+  $("drive-disconnect-button").addEventListener("click", () => runAction("drive-disconnect", async () => {
+    await api("/api/drive/disconnect", "POST", {});
+    feedback("drive-feedback", "Drive disconnected. Uploaded music stays in Drive.");
+  }, "drive-feedback"));
+  $("drive-client-json").addEventListener("change", async (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    try {
+      if (file.size > 65536) throw new Error("Choose a Google OAuth client JSON file smaller than 64 KB.");
+      const data = JSON.parse(await file.text());
+      const client = data.installed || data.web;
+      if (!client?.client_id || !client?.client_secret) throw new Error("This file does not contain Google OAuth client credentials.");
+      $("drive-client-id").value = client.client_id;
+      $("drive-client-secret").value = client.client_secret;
+      feedback("drive-feedback", "App credentials loaded. Save settings or click Connect Drive.");
+    } catch (error) { feedback("drive-feedback", error.message, true); }
+    finally { event.target.value = ""; }
   });
   refreshState();
 })();

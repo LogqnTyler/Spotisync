@@ -31,6 +31,8 @@ from mutagen.ogg import OggPage
 from mutagen.oggvorbis import OggVorbis
 
 from .worker import normalize_uri, WorkerFailure
+from .drive import DriveSync
+from .formats import EXTENSIONS
 
 
 SOURCE_QUALITIES = {"auto", "normal", "high", "very_high"}
@@ -129,8 +131,9 @@ def local_now() -> datetime:
 
 
 class WorkerRunner:
-    def __init__(self, state_dir: Path):
+    def __init__(self, state_dir: Path, music_dir: Path):
         self.state_dir = state_dir
+        self.music_dir = music_dir
         self.process = None
         self._running = False
         self._stopping = None
@@ -177,7 +180,8 @@ class WorkerRunner:
 
         async def receive():
             process = self.process
-            process.stdin.write(json.dumps({"command": command, "state_dir": str(self.state_dir), **values}).encode())
+            process.stdin.write(json.dumps({"command": command, "state_dir": str(self.state_dir),
+                                            "music_dir": str(self.music_dir), **values}).encode())
             await process.stdin.drain()
             process.stdin.close()
             result = None
@@ -205,7 +209,15 @@ class WorkerRunner:
 
 
 class SyncService:
-    def __init__(self, state_dir: Path, music_dir: Path, *, runner=None, now=None, clock=None, sleeper=None):
+    def __init__(self, state_dir: Path, music_dir: Path, *, runner=None, now=None, clock=None, sleeper=None,
+                 conversion_runner_factory=None):
+        default_workers = 8
+        try:
+            self.conversion_workers = int(os.environ.get("SPOTISYNC_CONVERSION_WORKERS", default_workers))
+        except ValueError:
+            raise ValueError("SPOTISYNC_CONVERSION_WORKERS must be an integer from 1 to 32.") from None
+        if not 1 <= self.conversion_workers <= 32:
+            raise ValueError("SPOTISYNC_CONVERSION_WORKERS must be an integer from 1 to 32.")
         self.state_dir = state_dir.resolve()
         self.music_dir = music_dir.resolve()
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -276,7 +288,12 @@ class SyncService:
             # A complete legacy snapshot proves successful membership; a failed refresh does not.
             self.db.execute("""UPDATE tracks SET membership_job=(SELECT refreshed_job FROM items
                 WHERE id=tracks.item_id AND complete=1)""")
-        self.runner = runner or WorkerRunner(self.state_dir)
+        self.runner = runner or WorkerRunner(self.state_dir, self.music_dir)
+        # Real conversions need isolated worker processes; injected runners may supply
+        # their own concurrency-safe implementation or an explicit factory.
+        self.conversion_runner_factory = conversion_runner_factory or (
+            (lambda: WorkerRunner(self.state_dir, self.music_dir))
+            if runner is None or isinstance(runner, WorkerRunner) else lambda: runner)
         self.now = now or local_now
         self.clock = clock or time.time
         self.sleep = sleeper or asyncio.sleep
@@ -296,7 +313,8 @@ class SyncService:
                       "progress_ready": False, "progress_from_resume": False, "total_provisional": False}
         self.conversion = {"running": False, "total": 0, "completed": 0, "failed": 0,
                             "skipped": 0, "skips": [], "format": None, "quality": None,
-                            "current_track": None, "message": None, "errors": []}
+                            "current_track": None, "message": None, "errors": [],
+                            "workers": self.conversion_workers, "active": 0}
         saved_conversion = self.setting("conversion_job")
         if saved_conversion:
             self.conversion.update({key: saved_conversion[key] for key in
@@ -306,6 +324,8 @@ class SyncService:
             self.conversion["message"] = "Offline conversion paused; queued work will resume."
         self.recover_publications()
         self.restore_sync_progress()
+
+        self.drive = DriveSync(self)
 
     def setting(self, key, default=None):
         row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
@@ -937,7 +957,8 @@ class SyncService:
                                                            "quality": quality},
                 "schedule": {"time": "03:00", "retry_until": "08:00", "timezone": zone or str(now.tzinfo),
                              "next_run": next_run.isoformat()}, "sync": dict(self.sync), "items": items,
-                "conversion": dict(self.conversion, errors=list(self.conversion["errors"]), skips=list(self.conversion["skips"]))}
+                "conversion": dict(self.conversion, errors=list(self.conversion["errors"]), skips=list(self.conversion["skips"])),
+                "drive": self.drive.snapshot()}
 
     def auth_failed(self, result):
         if result.get("status") == "auth_required":
@@ -1130,9 +1151,9 @@ class SyncService:
         return ({"status": "ok", "source": source} if source else
                 {"status": "blocked", "message": "Downloaded native original does not match the requested actual bitrate; playback is kept."})
 
-    async def convert_source(self, track, staging, fmt, *, quality="auto", verify_output=False):
-        if fmt not in {"ogg", "mp3", "aac"}:
-            raise ValueError("Choose Ogg, MP3, or AAC output format.")
+    async def convert_source(self, track, staging, fmt, *, quality="auto", verify_output=False, runner=None):
+        if fmt not in EXTENSIONS:
+            raise ValueError("Choose Ogg, MP3, AAC, WAV, or FLAC output format.")
         source = self.resolve_source(track, quality)
         if not source:
             raise OSError("Verified native original is missing; conversion blocked.")
@@ -1149,7 +1170,7 @@ class SyncService:
                 result = {"status": "ok", "filename": "native.ogg"}
             else:
                 # Offline conversion must not wait for Spotify's global server cooldown.
-                result = await self.runner.run("convert", uri=track["uri"],
+                result = await (runner or self.runner).run("convert", uri=track["uri"],
                     source_path=f"/proc/{os.getpid()}/fd/{parent}/{part.name}", output_dir=staging, format=fmt,
                     timeout=min(1800, max(180, track["duration_ms"] / 1000 * 3 + 120)))
         return result
@@ -1161,7 +1182,7 @@ class SyncService:
         metadata = result.get("track") or track
         ident = track["uri"].split(":")[-1]
         title = f"{metadata.get('artist') or track['artist']} - {metadata.get('name') or track['name']}"
-        suffix = {"ogg": ".ogg", "mp3": ".mp3", "aac": ".m4a"}[fmt]
+        suffix = EXTENSIONS[fmt]
         native = self.resolve_source(track, quality) if kind == "output" else None
         if kind == "output" and not native:
             raise OSError("Verified native original is missing; publication blocked.")
@@ -1257,8 +1278,8 @@ class SyncService:
         job = self.setting("conversion_job")
         if not job:
             fmt = self.setting("format", "ogg")
-            if fmt not in {"ogg", "mp3", "aac"}:
-                raise ValueError("Choose Ogg, MP3, or AAC output format.")
+            if fmt not in EXTENSIONS:
+                raise ValueError("Choose Ogg, MP3, AAC, WAV, or FLAC output format.")
             quality = self.setting("quality", "auto")
             if quality not in SOURCE_QUALITIES:
                 raise ValueError("Choose auto, normal, high, or very_high source quality.")
@@ -1271,79 +1292,43 @@ class SyncService:
         job.setdefault("quality", "auto")
         job.setdefault("skipped", 0)
         job.setdefault("skips", [])
+        # Older jobs have only a contiguous cursor. New jobs also persist entries
+        # finished out of order, so a restart does not redo successful siblings.
+        job.setdefault("finished", list(range(job["next"])))
+        job["workers"] = min(self.conversion_workers, max(1, job["total"]))
         self.set_setting("conversion_job", job)
         self.conversion.update({key: job[key] for key in ("total", "completed", "failed", "skipped", "skips", "format", "quality", "errors")})
-        self.conversion.update(running=True, current_track=None, message=None)
+        self.conversion.update(running=True, current_track=None, message=None, active=0, workers=job["workers"])
         self.sync.update(running=True, phase="conversion", current_item=None, current_track=None, message=None)
         self.task = asyncio.create_task(self.run_conversion(job))
 
     async def run_conversion(self, job):
-        quality = job.get("quality", "auto")
+        tasks = []
+        finished = set(job["finished"])
+        indices = iter(index for index in range(job["total"]) if index not in finished)
+        source_lock = asyncio.Lock()
+        active = {}
+
+        async def worker():
+            runner = self.conversion_runner_factory()
+            try:
+                for index in indices:
+                    await self.convert_entry(job, index, runner, source_lock, active)
+                    finished.add(index)
+                    job["finished"] = sorted(finished)
+                    while job["next"] in finished:
+                        job["next"] += 1
+                    self.set_setting("conversion_job", job)
+                    self.conversion.update({key: job[key] for key in
+                        ("completed", "failed", "errors", "skipped", "skips")})
+            finally:
+                if runner is not self.runner:
+                    await protected(runner.stop())
+
         try:
             self.recover_publications()
-            while job["next"] < job["total"]:
-                entry = job["queue"][job["next"]]
-                row = self.db.execute("SELECT * FROM tracks WHERE item_id=? AND key=? AND uri=?",
-                                      (entry["item_id"], entry["key"], entry["uri"])).fetchone()
-                track = dict(row) if row else None
-                name = track["name"] if track else entry["uri"]
-                self.conversion["current_track"] = name
-                self.sync["current_track"] = name
-                try:
-                    if not track or track["status"] != "downloaded":
-                        job["skipped"] += 1
-                        job["skips"].append({"name": name, "message": "Sync required: track is no longer an app-managed download; files kept."})
-                        job["next"] += 1
-                        self.set_setting("conversion_job", job)
-                        self.conversion.update(skipped=job["skipped"], skips=job["skips"])
-                        continue
-                    if (not track["path"] or not Path(track["path"]).parts
-                            or Path(track["path"]).parts[0] == ".spotisync-originals"):
-                        raise OSError("Native originals cannot be active playback outputs.")
-                    if self.db.execute("SELECT 1 FROM publications WHERE source_uri=? OR (item_id=? AND track_key=?)",
-                                       (track["uri"], track["item_id"], track["key"])).fetchone():
-                        raise OSError("Pending publication needs managed path recovery.")
-                    # Validate current ownership before backfill or conversion, and again before publication.
-                    try:
-                        with self.verified_file(track["path"], track["hash"]):
-                            pass
-                        present = True
-                    except FileNotFoundError:
-                        present = False
-                    result = await self.ensure_source(track, job["id"], quality=quality, offline=True)
-                    if result.get("status") == "sync_required":
-                        job["skipped"] += 1
-                        job["skips"].append({"name": name, "message": result["message"]})
-                        job["next"] += 1
-                        self.set_setting("conversion_job", job)
-                        self.conversion.update(skipped=job["skipped"], skips=job["skips"])
-                        continue
-                    if result.get("status") != "ok":
-                        raise OSError(result.get("message") or "Offline native validation failed.")
-                    if not present or track["format"] != job["format"] or not self.output_matches_source(track, result["source"]):
-                        item = self.item(track["item_id"])
-                        self.sync["current_item"] = item["name"]
-                        with self.directory(item["folder"]) as folder:
-                            with tempfile.TemporaryDirectory(prefix=".spotisync-", dir=f"/proc/{os.getpid()}/fd/{folder}") as staging:
-                                result = await self.convert_source(track, staging, job["format"], quality=quality, verify_output=True)
-                                if result.get("status") != "ok":
-                                    raise OSError(result.get("message") or "Local conversion failed.")
-                                try:
-                                    with self.verified_file(track["path"], track["hash"]):
-                                        pass
-                                except FileNotFoundError:
-                                    pass
-                                self.publish_staged(track, item, job["id"], folder, staging, result,
-                                                    job["format"], replacing=True, quality=quality)
-                    else:
-                        self.mark_output_source(track, result["source"], quality, job["id"])
-                    job["completed"] += 1
-                except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
-                    job["failed"] += 1
-                    job["errors"].append({"name": name, "message": str(exc)})
-                job["next"] += 1
-                self.set_setting("conversion_job", job)
-                self.conversion.update({key: job[key] for key in ("completed", "failed", "errors")})
+            tasks = [asyncio.create_task(worker()) for _ in range(job["workers"])]
+            await asyncio.gather(*tasks)
             self.set_setting("conversion_job", None)
             self.conversion["message"] = ("Conversion finished with errors; existing playback is kept." if job["failed"] else
                 "Offline conversion finished; skipped tracks require Sync." if job["skipped"] else "Conversion finished.")
@@ -1351,8 +1336,83 @@ class SyncService:
             self.conversion["message"] = "Conversion paused; queued work will resume."
             raise
         finally:
-            self.conversion.update(running=False, current_track=None)
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await protected(asyncio.gather(*tasks, return_exceptions=True))
+            self.conversion.update(running=False, current_track=None, active=0)
             self.sync.update(running=False, phase=None, current_item=None, current_track=None)
+            if not self._closing:
+                self.drive.queue()
+
+    async def convert_entry(self, job, index, runner, source_lock, active):
+        quality = job.get("quality", "auto")
+        entry = job["queue"][index]
+        row = self.db.execute("SELECT * FROM tracks WHERE item_id=? AND key=? AND uri=?",
+                              (entry["item_id"], entry["key"], entry["uri"])).fetchone()
+        track = dict(row) if row else None
+        name = track["name"] if track else entry["uri"]
+        active[index] = name
+
+        def progress():
+            self.conversion["active"] = len(active)
+            current = active[min(active)] if active else None
+            self.conversion["current_track"] = self.sync["current_track"] = current
+
+        progress()
+        try:
+            if not track or track["status"] != "downloaded":
+                job["skipped"] += 1
+                job["skips"].append({"name": name, "message": "Sync required: track is no longer an app-managed download; files kept."})
+                return
+            if (not track["path"] or not Path(track["path"]).parts
+                    or Path(track["path"]).parts[0] == ".spotisync-originals"):
+                raise OSError("Native originals cannot be active playback outputs.")
+            if self.db.execute("SELECT 1 FROM publications WHERE source_uri=? OR (item_id=? AND track_key=?)",
+                                (track["uri"], track["item_id"], track["key"])).fetchone():
+                raise OSError("Pending publication needs managed path recovery.")
+            try:
+                with self.verified_file(track["path"], track["hash"]):
+                    pass
+                present = True
+            except FileNotFoundError:
+                present = False
+            # Legacy original adoption uses the serialized source worker. Encoding
+            # and verification of independent playback files run concurrently.
+            async with source_lock:
+                result = await self.ensure_source(track, job["id"], quality=quality, offline=True)
+            if result.get("status") == "sync_required":
+                job["skipped"] += 1
+                job["skips"].append({"name": name, "message": result["message"]})
+                return
+            if result.get("status") != "ok":
+                raise OSError(result.get("message") or "Offline native validation failed.")
+            if not present or track["format"] != job["format"] or not self.output_matches_source(track, result["source"]):
+                item = self.item(track["item_id"])
+                self.sync["current_item"] = item["name"]
+                with self.directory(item["folder"]) as folder:
+                    with tempfile.TemporaryDirectory(prefix=".spotisync-", dir=f"/proc/{os.getpid()}/fd/{folder}") as staging:
+                        result = await self.convert_source(track, staging, job["format"], quality=quality,
+                                                           verify_output=True, runner=runner)
+                        if result.get("status") != "ok":
+                            raise OSError(result.get("message") or "Local conversion failed.")
+                        try:
+                            with self.verified_file(track["path"], track["hash"]):
+                                pass
+                        except FileNotFoundError:
+                            pass
+                        self.publish_staged(track, item, job["id"], folder, staging, result,
+                                            job["format"], replacing=True, quality=quality)
+            else:
+                self.mark_output_source(track, result["source"], quality, job["id"])
+            job["completed"] += 1
+        except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
+            job["failed"] += 1
+            job["errors"].append({"name": name, "message": str(exc)})
+        finally:
+            active.pop(index, None)
+            progress()
 
     def start_job(self, item_id=None, *, nightly=False, existing=None):
         if self.busy:
@@ -1491,6 +1551,8 @@ class SyncService:
                 except ValueError:
                     pass
             self.sync.update(running=False, phase=None, current_item=None, current_track=None)
+            if not self._closing:
+                self.drive.queue()
 
     async def connect(self):
         def event(value):
@@ -1516,6 +1578,9 @@ class SyncService:
         self.task = asyncio.create_task(self.connect())
 
     async def disconnect(self):
+        if self.drive.status["running"] or self.drive.exchanging:
+            raise RuntimeError("Wait for the Drive operation to finish before disconnecting Spotify.")
+
         async def cleanup():
             self.account["connected"] = False
             self.set_setting("auth_valid", False)
@@ -1528,6 +1593,7 @@ class SyncService:
                         pass
             await self.runner.stop()
             for name in ("credentials.json", "api_credentials.json"):
+                (self.music_dir / f".spotisync-{name}").unlink(missing_ok=True)
                 (self.state_dir / name).unlink(missing_ok=True)
             self.account.update(connected=False, username=None, connecting=False, auth_url=None, message=None)
             self.set_setting("auth_valid", False)
@@ -1546,13 +1612,50 @@ class SyncService:
         if conversion_job:
             self.start_conversion()
             return
-        if not self.account["connected"] or not in_window(now):
-            return
-        existing = self.setting("job")
-        if existing and existing["date"] == now.date().isoformat():
-            self.start_job(existing=existing)
-        elif self.setting("last_nightly") != now.date().isoformat() and self.db.execute("SELECT 1 FROM items LIMIT 1").fetchone():
-            self.start_job(nightly=True)
+        if self.account["connected"] and in_window(now):
+            existing = self.setting("job")
+            if existing and existing["date"] == now.date().isoformat():
+                self.start_job(existing=existing)
+                return
+            if self.setting("last_nightly") != now.date().isoformat() and self.db.execute("SELECT 1 FROM items LIMIT 1").fetchone():
+                self.start_job(nightly=True)
+                return
+        self.drive.tick()
+
+    def migrate_credentials(self):
+        """Move legacy secrets across mounts without overwriting an existing login."""
+        for name in ("credentials.json", "api_credentials.json"):
+            source = self.state_dir / name
+            destination = self.music_dir / f".spotisync-{name}"
+            try:
+                source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                continue
+            with os.fdopen(source_fd, "rb") as old:
+                if not stat.S_ISREG(os.fstat(old.fileno()).st_mode):
+                    raise OSError("Saved credentials must be a regular file.")
+                fd, temporary = tempfile.mkstemp(prefix=".spotisync-credentials-", dir=self.music_dir)
+                try:
+                    with os.fdopen(fd, "wb") as new:
+                        shutil.copyfileobj(old, new)
+                        new.flush()
+                        os.fsync(new.fileno())
+                    try:
+                        rename_noreplace(Path(temporary).name, destination.name, self.music_fd, self.music_fd)
+                    except FileExistsError:
+                        pass
+                    fd = os.open(destination, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    try:
+                        if not stat.S_ISREG(os.fstat(fd).st_mode):
+                            raise OSError("Saved credentials must be a regular file.")
+                        os.fchmod(fd, 0o600)
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    os.fsync(self.music_fd)
+                    source.unlink()
+                finally:
+                    Path(temporary).unlink(missing_ok=True)
 
     async def startup(self):
         job = self.setting("conversion_job")
@@ -1566,7 +1669,8 @@ class SyncService:
                 if asyncio.current_task().cancelling():
                     raise
             self.ready = False
-        if (self.state_dir / "credentials.json").exists() and self.setting("auth_valid", True):
+        self.migrate_credentials()
+        if (self.music_dir / ".spotisync-credentials.json").exists() and self.setting("auth_valid", True):
             epoch = self._auth_epoch
             self.probe = asyncio.create_task(self.worker_call("probe", timeout=90))
             try:
