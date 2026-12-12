@@ -202,7 +202,7 @@
     const ready = Boolean(state);
     const account = state?.account;
     const drive = state?.drive;
-    const driveRunning = Boolean(drive?.running || drive?.connecting) || pending.has("drive-sync");
+    const driveRunning = Boolean(drive?.running || drive?.stopping || drive?.connecting) || pending.has("drive-sync");
     const running = Boolean(state?.sync?.running) || pending.has("convert") || driveRunning;
     const converting = Boolean(state?.conversion?.running);
     const accountBusy = pending.has("connect") || pending.has("disconnect") || Boolean(account?.connecting);
@@ -224,15 +224,21 @@
     $("quality-select").disabled = !ready || settingsBusy || converting || pending.has("convert");
     $("convert-button").disabled = !ready || running || accountBusy || removing || settingsBusy || pending.has("sync") || !state?.items.some((item) => count(item.downloaded_count) > 0);
     text($("convert-button"), converting ? "Converting..." : pending.has("convert") ? "Starting..." : "Convert existing songs");
-    const driveBusy = driveRunning || pending.has("drive-connect") || pending.has("drive-disconnect") || pending.has("drive-settings");
-    for (const id of ["drive-client-id", "drive-client-secret", "drive-client-json", "drive-auto-sync", "drive-save-button", "drive-switch-button"]) $(id).disabled = !ready || driveBusy;
-    $("drive-connect-button").disabled = !ready || driveBusy || running || accountBusy;
-    text($("drive-connect-button"), drive?.connecting || pending.has("drive-connect") ? "Connecting..." : drive?.connected ? "Reconnect Drive" : "Connect Drive");
+    const driveBusy = driveRunning || pending.has("drive-stop") || pending.has("drive-connect") || pending.has("drive-disconnect") || pending.has("drive-settings");
+    for (const id of ["drive-client-id", "drive-client-secret", "drive-client-json", "drive-auto-sync", "drive-save-button"]) $(id).disabled = !ready || driveBusy;
+    $("drive-connect-button").disabled = !ready || driveBusy;
+    text($("drive-connect-button"), drive?.connecting || pending.has("drive-connect") ? "Connecting..." : drive?.connected ? "Change Google account" : "Connect Google account");
     $("drive-sync-button").hidden = !drive?.connected;
     $("drive-sync-button").disabled = !ready || driveBusy || running || accountBusy || pending.has("sync") || pending.has("convert");
-    text($("drive-sync-button"), drive?.running ? "Uploading..." : "Sync now");
+    text($("drive-sync-button"), drive?.stopping ? "Stopping..." : drive?.running ? "Uploading..." : drive?.stopped ? "Resume syncing" : "Sync now");
     $("drive-disconnect-button").hidden = !drive?.connected && !drive?.connecting;
-    $("drive-disconnect-button").disabled = drive?.running || pending.has("drive-disconnect") || pending.has("drive-connect");
+    $("drive-disconnect-button").disabled = Boolean(drive?.running || drive?.stopping || drive?.exchanging)
+      || pending.has("drive-stop") || pending.has("drive-disconnect") || pending.has("drive-connect") || pending.has("drive-settings");
+    $("drive-stop-button").hidden = !drive?.connected;
+    $("drive-stop-button").disabled = !ready || Boolean(drive?.stopped || drive?.stopping || drive?.connecting)
+      || pending.has("drive-stop") || pending.has("drive-connect") || pending.has("drive-disconnect");
+    text($("drive-stop-button"), drive?.stopping || pending.has("drive-stop") ? "Stopping syncing..." : drive?.stopped ? "Syncing stopped" : "Stop syncing");
+    $("drive-stop-button").setAttribute("aria-busy", String(Boolean(drive?.stopping || pending.has("drive-stop"))));
     for (const [id, row] of rows) {
       row.sync.disabled = !account?.connected || accountBusy || running || removing || settingsBusy || pending.has("sync");
       text(row.sync, pending.has("sync") && pending.has(`sync:${id}`) ? "Starting..." : "Sync");
@@ -431,6 +437,13 @@
   function renderDrive() {
     const drive = state.drive || {};
     text($("drive-account-status"), drive.connected ? `Connected${drive.username ? ` as ${drive.username}` : " to Google Drive"}` : "Connect Google Drive to back up your music.");
+    text($("drive-control-help"), drive.stopping
+      ? "Stopping uploads. The current request may finish; no further files or chunks will be sent."
+      : drive.stopped && drive.connected
+        ? "All Drive uploads are stopped, including automatic and scheduled syncs. Resume syncing, disconnect, or change Google account."
+        : drive.connected
+          ? "Stop syncing before disconnecting or changing accounts. Uploads stay stopped until you resume or connect an account."
+          : "Connect your Google account in your browser. Connecting enables uploads according to your automatic sync setting.");
     text($("drive-redirect-uri"), drive.redirect_uri || "http://127.0.0.1:8000/api/drive/callback");
     const signature = JSON.stringify([drive.client_id, drive.auto_sync]);
     if (signature !== driveSettingsSignature) {
@@ -647,9 +660,9 @@
       feedback("drive-feedback", "Drive settings saved.");
     }, "drive-feedback");
   });
-  function connectDrive(newAccount = false) {
-    if (!state || pending.has("drive-connect") || state.drive?.connecting) return;
-    if (!$("drive-settings-form").checkValidity()) {
+  function connectDrive() {
+    if (!state || pending.has("drive-connect") || state.drive?.connecting || state.drive?.running || state.drive?.stopping || pending.has("drive-stop")) return;
+    if (!state.drive?.configured && !$("drive-settings-form").checkValidity()) {
       $("drive-setup").open = true;
       $("drive-settings-form").reportValidity();
       return;
@@ -666,8 +679,8 @@
     driveAuthAttempt = { popup, opened: false };
     runAction("drive-connect", async () => {
       try {
-        await saveDriveSettings();
-        const result = await api("/api/drive/connect", "POST", { new_account: newAccount });
+        if (!state.drive?.configured) await saveDriveSettings();
+        const result = await api("/api/drive/connect", "POST", { new_account: true });
         if (result.url) acceptDriveAuthUrl(result.url);
         feedback("drive-feedback", result.url ? "Choose your Google account in the opened tab, or use the authorization link." : "Checking the saved Google connection...");
       } catch (error) {
@@ -677,9 +690,14 @@
     }, "drive-feedback");
   }
   $("drive-connect-button").addEventListener("click", () => connectDrive());
-  $("drive-switch-button").addEventListener("click", () => connectDrive(true));
   $("drive-sync-button").addEventListener("click", () => runAction("drive-sync", async () => {
-    await api("/api/drive/sync", "POST", {});
+    await api(state.drive?.stopped ? "/api/drive/resume" : "/api/drive/sync", "POST", {});
+  }, "drive-feedback"));
+  $("drive-stop-button").addEventListener("click", () => runAction("drive-stop", async () => {
+    const drive = await api("/api/drive/stop", "POST", {});
+    state.drive = drive;
+    renderDrive();
+    feedback("drive-feedback", drive.stopping ? "Stopping Drive uploads..." : "Drive syncing stopped. You can disconnect or change Google account.");
   }, "drive-feedback"));
   $("drive-disconnect-button").addEventListener("click", () => runAction("drive-disconnect", async () => {
     await api("/api/drive/disconnect", "POST", {});

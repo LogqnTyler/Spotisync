@@ -78,6 +78,7 @@ function harness() {
     URL, AbortController, Error, TypeError,
     Date: class extends Date { static now() { return now; } },
     document: { createElement: (tag) => new Element(tag), getElementById: get, activeElement: null },
+    window: { open: () => null },
     IntersectionObserver: class {
       constructor(callback) { this.callback = callback; this.nodes = new Set(); observer = this; }
       observe(node) { this.nodes.add(node); }
@@ -195,6 +196,79 @@ test("Drive polling preserves unsaved credentials and never fills client secret"
   assert.equal(h.get("drive-client-id").value, "unsaved-id");
   assert.equal(h.get("drive-client-secret").value, "typed-secret");
   assert.equal(h.get("drive-auto-sync").checked, false);
+});
+
+test("Drive stop stays available during uploads and unlocks disconnect and account chooser after drain", async () => {
+  const h = harness(), stopped = deferred();
+  h.state.drive = { connected: true, configured: true, running: true, auto_sync: true };
+  h.ui.renderState();
+  assert.equal(h.get("drive-stop-button").hidden, false);
+  assert.equal(h.get("drive-stop-button").disabled, false);
+  assert.equal(h.get("drive-connect-button").disabled, true);
+  h.fetch((path) => {
+    if (path === "/api/drive/stop") return stopped.promise;
+    return response(h.state);
+  });
+  h.get("drive-stop-button").emit("click");
+  assert.equal(h.get("drive-stop-button").disabled, true);
+  assert.equal(h.get("drive-disconnect-button").disabled, true);
+  stopped.resolve(response({ ...h.state.drive, stopped: true, stopping: true }));
+  await settle();
+  assert.match(h.get("drive-control-help").textContent, /current request may finish/);
+  assert.equal(h.get("drive-disconnect-button").disabled, true);
+  Object.assign(h.state.drive, { running: false, stopping: false });
+  h.ui.setState(h.state);
+  h.ui.renderState();
+  assert.equal(h.get("drive-disconnect-button").disabled, false);
+  assert.equal(h.get("drive-connect-button").disabled, false);
+  assert.equal(h.get("drive-connect-button").textContent, "Change Google account");
+  assert.equal(h.get("drive-sync-button").textContent, "Resume syncing");
+  assert.match(h.get("drive-control-help").textContent, /automatic and scheduled/);
+  assert.deepEqual(h.calls.filter((call) => call.method === "POST").map((call) => call.path), ["/api/drive/stop"]);
+});
+
+test("Drive resume requires explicit resume action", async () => {
+  const h = harness();
+  h.state.drive = { connected: true, configured: true, stopped: true };
+  h.ui.renderState();
+  h.get("drive-sync-button").emit("click");
+  await settle();
+  assert.deepEqual(h.calls.filter((call) => call.method === "POST").map((call) => call.path), ["/api/drive/resume"]);
+});
+
+test("Google account change uses saved app credentials without settings mutation or rclone", async () => {
+  const h = harness();
+  h.state.drive = { connected: true, configured: true, stopped: true, client_id: "saved-id" };
+  h.fetch((path) => response(path === "/api/drive/connect"
+    ? { url: "https://accounts.google.com/o/oauth2/v2/auth?prompt=select_account" } : h.state));
+  h.ui.renderState();
+  h.get("drive-connect-button").emit("click");
+  await settle();
+  const mutations = h.calls.filter((call) => call.method !== "GET");
+  assert.equal(mutations.length, 1);
+  assert.equal(mutations[0].path, "/api/drive/connect");
+  assert.deepEqual(JSON.parse(mutations[0].body), { new_account: true });
+  assert.match(h.get("drive-feedback").textContent, /authorization link/);
+});
+
+test("Google account chooser can be canceled with disconnect", () => {
+  const h = harness();
+  h.state.drive = { configured: true, connecting: true, exchanging: false };
+  h.ui.renderState();
+  assert.equal(h.get("drive-disconnect-button").hidden, false);
+  assert.equal(h.get("drive-disconnect-button").disabled, false);
+  h.state.drive.exchanging = true;
+  h.ui.renderState();
+  assert.equal(h.get("drive-disconnect-button").disabled, true);
+});
+
+test("stopped Drive account can be changed during Spotify downloads", () => {
+  const h = harness();
+  h.state.drive = { configured: true, connected: true, stopped: true };
+  h.state.sync = { running: true };
+  h.ui.renderState();
+  assert.equal(h.get("drive-connect-button").disabled, false);
+  assert.equal(h.get("drive-disconnect-button").disabled, false);
 });
 
 test("Drive settings submit sends only Drive configuration and clears typed secret", async () => {

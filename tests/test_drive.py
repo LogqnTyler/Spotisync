@@ -61,6 +61,7 @@ class FakeDrive:
         self.items = {"root": {}}
         self.calls, self.uploads = [], []
         self.sessions = {}
+        self.parts = {}
         self.counter = 0
 
     def __call__(self, method, url, **kwargs):
@@ -103,7 +104,16 @@ class FakeDrive:
             return 200, {"location": location}, {}
         if method == "PUT" and url in self.sessions:
             ident, parent, name = self.sessions[url]
-            content = kwargs["data"].read()
+            chunk = kwargs["data"]
+            content_range = kwargs["headers"]["Content-Range"]
+            bounds, total = content_range.removeprefix("bytes ").split("/")
+            start, end = map(int, bounds.split("-"))
+            assert start == len(self.parts.get(url, b""))
+            assert end == start + len(chunk) - 1
+            self.parts[url] = self.parts.get(url, b"") + chunk
+            if end + 1 < int(total):
+                return 308, {"Range": f"bytes=0-{end}"}, {}
+            content = self.parts.pop(url)
             self.uploads.append(content)
             item = {"id": ident, "name": name, "mimeType": "audio/ogg",
                     "md5Checksum": hashlib.md5(content).hexdigest(), "version": str(len(self.uploads))}
@@ -190,6 +200,7 @@ def test_invalid_grant_disconnects_and_switching_account_requests_google_chooser
     result = service.drive.start_connect(new_account=True)
     assert "select_account" in result["url"]
     service.drive.pending_auth = None
+    connect(service)
     service.drive.credentials["expires_at"] = 0
     monkeypatch.setattr(module, "request", lambda *a, **kw: (400, {}, {"error": "invalid_grant"}))
     with pytest.raises(DriveError, match="Reconnect"):
@@ -339,6 +350,177 @@ def test_disconnect_removes_local_tokens_without_revoking_shared_rclone_login(se
     assert not service.setting("drive_pending")
 
 
+def test_stop_during_upload_drains_only_current_chunk_then_allows_account_switch(service, monkeypatch):
+    connect(service)
+    music(service, content=b"x" * (module.UPLOAD_CHUNK_SIZE * 2 + 123))
+    fake = FakeDrive()
+    entered, release = threading.Event(), threading.Event()
+
+    def respond(method, url, **kwargs):
+        if method == "PUT":
+            entered.set()
+            assert release.wait(5)
+        return fake(method, url, **kwargs)
+
+    monkeypatch.setattr(module, "request", respond)
+
+    async def run():
+        drive = service.drive
+        drive.start()
+        assert await asyncio.to_thread(entered.wait, 3)
+        drive.stop()
+        drive.stop()  # Repeated clicks must not interrupt protected request cleanup.
+        assert drive.stopped and drive.stopping and service.busy
+        assert not service.setting("drive_pending")
+        with pytest.raises(RuntimeError, match="Stop syncing"):
+            await drive.disconnect()
+        with pytest.raises(RuntimeError):
+            drive.start_connect(new_account=True)
+        release.set()
+        await drive.stop_task
+        assert not drive.status["running"] and not drive.stopping
+        assert not service.setting("drive_pending")
+        assert not fake.uploads
+        assert len(next(iter(fake.parts.values()))) == module.UPLOAD_CHUNK_SIZE
+        assert len([call for call in fake.calls if call[0] == "PUT"]) == 1
+        await drive.disconnect()
+        result = drive.start_connect(new_account=True)
+        assert "select_account" in result["url"]
+        assert not drive.connected and not drive.credentials.get("refresh_token")
+
+    asyncio.run(run())
+
+
+def test_stopped_sync_survives_restart_and_all_triggers_until_explicit_resume(service, monkeypatch):
+    connect(service)
+    music(service)
+    fake = FakeDrive()
+    monkeypatch.setattr(module, "request", fake)
+
+    async def run():
+        service.drive.queue()
+        service.drive.stop()
+        service.drive.queue()
+        service.drive.tick()
+        assert not service.setting("drive_pending") and service.task is None
+        await service.close()
+        restarted = SyncService(service.state_dir, service.music_dir, runner=AsyncMock(),
+            now=lambda: datetime(2026, 12, 6, 3, tzinfo=timezone.utc), clock=service.clock)
+        try:
+            restarted.ready = True
+            assert restarted.drive.connected and restarted.drive.stopped
+            restarted.drive.queue()
+            await restarted.tick()
+            assert not fake.calls and restarted.task is None
+            with pytest.raises(RuntimeError, match="Resume syncing"):
+                restarted.drive.start()
+            restarted.drive.configure(CLIENT, auto_sync=True)
+            assert restarted.drive.stopped and not restarted.setting("drive_pending")
+            restarted.drive.start(resume=True)
+            await restarted.task
+            assert fake.uploads == [b"verified audio"]
+            assert not restarted.drive.stopped
+        finally:
+            await restarted.close()
+
+    asyncio.run(run())
+
+
+def test_stop_before_worker_starts_and_during_spotify_work(service):
+    connect(service)
+
+    async def run():
+        service.drive.start()
+        service.drive.stop()
+        await service.drive.stop_task
+        assert not service.drive.status["running"] and not service.busy
+        spotify = service.task = asyncio.create_task(asyncio.sleep(10))
+        service.drive.stop()
+        assert not spotify.cancelling()
+        result = service.drive.start_connect(new_account=True)
+        assert "select_account" in result["url"] and service.task is spotify
+        spotify.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await spotify
+
+    asyncio.run(run())
+
+
+def test_account_switch_forgets_previous_account_even_if_google_declined(service):
+    connect(service)
+    service.drive.credentials.update(root_id="old-folder", folder_url="https://drive.google.com/drive/folders/old")
+    service.set_setting("drive_last_sync", "previous upload")
+    service.drive.queue()
+    result = service.drive.start_connect(new_account=True)
+    query = parse_qs(urlsplit(result["url"]).query)
+    asyncio.run(service.drive.callback(query["state"][0], error="access_denied"))
+    assert not service.drive.connected and service.drive.stopped
+    assert not service.drive.credentials.get("root_id")
+    assert not service.drive.credentials.get("refresh_token")
+    assert service.drive.credentials["client_id"] == CLIENT
+    assert not service.setting("drive_pending") and not service.setting("drive_last_sync")
+
+
+def test_new_account_uses_new_identity_and_destination(service, monkeypatch):
+    connect(service)
+    drive = service.drive
+    drive.credentials.update(root_id="old-folder", root_account="user-1")
+    result = drive.start_connect(new_account=True)
+    state = parse_qs(urlsplit(result["url"]).query)["state"][0]
+
+    def respond(method, url, **kwargs):
+        if url == TOKEN:
+            return 200, {}, {"access_token": "new-access", "refresh_token": "new-refresh"}
+        assert url == API + "/about"
+        assert kwargs["headers"]["Authorization"] == "Bearer new-access"
+        return 200, {}, {"user": {"permissionId": "user-2", "emailAddress": "new@example.test"}}
+
+    monkeypatch.setattr(module, "request", respond)
+    asyncio.run(drive.callback(state, code="new-account-code"))
+    assert drive.connected and not drive.stopped
+    assert drive.credentials["account_id"] == "user-2"
+    assert drive.snapshot()["username"] == "new@example.test"
+    assert not drive.credentials.get("root_id")
+    assert service.setting("drive_pending")
+
+
+def test_stop_during_authorization_cannot_reenable_uploads(service, monkeypatch):
+    service.drive.configure(CLIENT, "secret")
+    state = parse_qs(urlsplit(service.drive.authorize()).query)["state"][0]
+    entered, release = threading.Event(), threading.Event()
+
+    def respond(method, url, **kwargs):
+        assert url == TOKEN
+        entered.set()
+        assert release.wait(5)
+        return 200, {}, {"access_token": "new-access", "refresh_token": "new-refresh"}
+
+    monkeypatch.setattr(module, "request", respond)
+
+    async def run():
+        callback = asyncio.create_task(service.drive.callback(state, code="code"))
+        assert await asyncio.to_thread(entered.wait, 3)
+        service.drive.stop()
+        release.set()
+        await callback
+        assert service.drive.stopped and not service.drive.connected
+        assert not service.setting("drive_pending")
+
+    asyncio.run(run())
+
+
+def test_large_audio_uses_confirmed_resumable_chunks(service, monkeypatch):
+    connect(service)
+    content = b"x" * (module.UPLOAD_CHUNK_SIZE * 2 + 123)
+    music(service, content=content)
+    fake = FakeDrive()
+    monkeypatch.setattr(module, "request", fake)
+    asyncio.run(service.drive.run())
+    assert fake.uploads == [content]
+    chunks = [call[2]["data"] for call in fake.calls if call[0] == "PUT"]
+    assert list(map(len, chunks)) == [module.UPLOAD_CHUNK_SIZE, module.UPLOAD_CHUNK_SIZE, 123]
+
+
 def test_http_contract_and_cross_origin_protection(service, monkeypatch):
     async def startup():
         service.ready = True
@@ -358,4 +540,8 @@ def test_http_contract_and_cross_origin_protection(service, monkeypatch):
         assert response.status_code == 303 and response.headers["location"] == "/"
         assert response.headers["cache-control"] == "no-store"
         assert client.post("/api/drive/sync", json={}).status_code == 400
+        assert client.post("/api/drive/stop", json={}, headers={"Origin": "https://evil.test"}).status_code == 403
+        assert client.post("/api/drive/stop", content="{}").status_code == 415
+        assert client.post("/api/drive/stop", json={}).json()["stopped"]
+        assert client.post("/api/drive/resume", json={}).status_code == 400
         assert client.post("/api/box/connect", json={}).status_code == 404

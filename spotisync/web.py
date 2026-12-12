@@ -67,7 +67,7 @@ def create_app(*, service=None):
                 origin and origin != f"{request.url.scheme}://{request.headers.get('host')}"
             ):
                 return JSONResponse({"detail": "Cross-origin requests are not allowed."}, status_code=403)
-            if request.url.path in {"/api/items", "/api/sync", "/api/settings", "/api/convert", "/api/drive/settings", "/api/drive/connect", "/api/drive/import", "/api/drive/sync", "/api/drive/disconnect"} and request.method != "DELETE":
+            if request.url.path in {"/api/items", "/api/sync", "/api/settings", "/api/convert", "/api/drive/settings", "/api/drive/connect", "/api/drive/import", "/api/drive/sync", "/api/drive/stop", "/api/drive/resume", "/api/drive/disconnect"} and request.method != "DELETE":
                 if request.headers.get("content-type", "").split(";", 1)[0] != "application/json":
                     return JSONResponse({"detail": "Use application/json."}, status_code=415)
         response = await call_next(request)
@@ -185,6 +185,17 @@ def create_app(*, service=None):
     async def drive_disconnect(request: Request):
         await request.app.state.service.drive.disconnect()
         return {"status": "ok"}
+
+    @app.post("/api/drive/stop", status_code=202)
+    async def drive_stop(request: Request):
+        drive = request.app.state.service.drive
+        drive.stop()
+        return drive.snapshot()
+
+    @app.post("/api/drive/resume", status_code=202)
+    async def drive_resume(request: Request):
+        request.app.state.service.drive.start(resume=True)
+        return {"status": "queued"}
 
     static = Path(__file__).parent / "static"
     app.mount("/static", StaticFiles(directory=static), name="static")

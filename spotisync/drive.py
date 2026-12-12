@@ -26,6 +26,7 @@ UPLOAD = "https://www.googleapis.com/upload/drive/v3"
 TOKEN = "https://oauth2.googleapis.com/token"
 FOLDER = "application/vnd.google-apps.folder"
 FIELDS = "id,name,mimeType,md5Checksum,version,appProperties,webViewLink"
+UPLOAD_CHUNK_SIZE = 1024 * 1024  # A multiple of Google's required 256 KiB chunk size.
 
 
 class DriveError(RuntimeError):
@@ -84,6 +85,9 @@ class DriveSync:
             self.credentials = {}
         self.pending_auth = None
         self.exchanging = False
+        self.auth_epoch = 0
+        self.upload_task = None
+        self.stop_task = None
         self.status = {"running": False, "completed": 0, "total": 0, "uploaded": 0,
                        "unchanged": 0, "failed": 0, "current_file": None,
                        "message": None, "errors": []}
@@ -95,6 +99,14 @@ class DriveSync:
     @property
     def connected(self):
         return bool(self.credentials.get("enabled") and self.credentials.get("refresh_token"))
+
+    @property
+    def stopped(self):
+        return self.credentials.get("sync_stopped", False)
+
+    @property
+    def stopping(self):
+        return self.stop_task is not None and not self.stop_task.done()
 
     def save(self):
         fd, temporary = tempfile.mkstemp(prefix=".drive-", dir=self.service.state_dir)
@@ -115,7 +127,9 @@ class DriveSync:
     def snapshot(self):
         self.expire_auth()
         return dict(self.status, errors=list(self.status["errors"]), connected=self.connected,
+                    stopped=self.stopped, stopping=self.stopping,
                     connecting=bool(self.pending_auth or self.exchanging),
+                    exchanging=self.exchanging,
                     auth_url=self.pending_auth[2] if self.pending_auth else None,
                     configured=bool(self.credentials.get("client_id") and self.credentials.get("client_secret")),
                     client_id=self.credentials.get("client_id", ""),
@@ -124,7 +138,7 @@ class DriveSync:
                     folder_url=self.credentials.get("folder_url"), last_sync=self.service.setting("drive_last_sync"))
 
     def configure(self, client_id, client_secret="", auto_sync=True):
-        if self.status["running"] or self.exchanging:
+        if self.status["running"] or self.stopping or self.exchanging:
             raise RuntimeError("Wait for the current Drive operation to finish.")
         client_id, client_secret = client_id.strip(), client_secret.strip()
         if not re.fullmatch(r"[A-Za-z0-9_.-]+\.apps\.googleusercontent\.com", client_id):
@@ -133,7 +147,8 @@ class DriveSync:
             raise ValueError("Enter the Google app client secret.")
         if (client_id != self.credentials.get("client_id") or
                 (client_secret and client_secret != self.credentials.get("client_secret"))):
-            self.credentials = {"client_id": client_id, "client_secret": client_secret}
+            self.credentials = {"client_id": client_id, "client_secret": client_secret,
+                                "sync_stopped": self.stopped}
             self.service.set_setting("drive_last_sync", None)
             self.service.set_setting("drive_last_day", None)
             self.service.set_setting("drive_next_attempt", 0)
@@ -155,8 +170,13 @@ class DriveSync:
         return url
 
     def start_connect(self, *, new_account=False):
-        if self.service.busy or self.exchanging:
-            raise RuntimeError("Wait for the current job before connecting Drive.")
+        if (self.status["running"] or self.stopping or self.exchanging or self.service._closing
+                or (not new_account and self.service.busy)):
+            raise RuntimeError("Stop syncing and wait for the current Drive operation before connecting.")
+        if new_account:
+            # Forget the old account before opening Google so a declined or abandoned
+            # switch cannot resume uploads into the previous account.
+            self.clear_account()
         if not new_account and self.credentials.get("refresh_token"):
             self.exchanging = True
             self.service.task = asyncio.create_task(self.connect_saved())
@@ -164,14 +184,18 @@ class DriveSync:
         return {"url": self.authorize()}
 
     async def identify(self):
+        epoch = self.auth_epoch
         data = await self.api("GET", "/about", params={"fields": "user(displayName,emailAddress,permissionId)"})
+        if epoch != self.auth_epoch:
+            raise DriveError("Drive syncing stopped. Connect again when ready.")
         user = data["user"]
         if self.credentials.get("account_id") != user["permissionId"]:
             for key in ("root_id", "root_account", "folder_url"):
                 self.credentials.pop(key, None)
             self.service.set_setting("drive_last_sync", None)
             self.service.set_setting("drive_last_day", None)
-        self.credentials.update(account_id=user["permissionId"], username=user.get("emailAddress") or user.get("displayName"), enabled=True)
+        self.credentials.update(account_id=user["permissionId"], username=user.get("emailAddress") or user.get("displayName"),
+                                enabled=True, sync_stopped=False)
         self.save()
         self.service.set_setting("drive_next_attempt", 0)
         self.status["message"] = "Google Drive connected. Music uploads are ready."
@@ -235,8 +259,11 @@ class DriveSync:
             self.status["message"] = "Google authorization was declined. Connect again when ready."
             return
         self.exchanging = True
+        epoch = self.auth_epoch
         try:
             await self.token(grant_type="authorization_code", code=code, redirect_uri=REDIRECT_URI)
+            if epoch != self.auth_epoch:
+                raise DriveError("Drive syncing stopped. Connect again when ready.")
             await self.identify()
         except DriveError as exc:
             self.status["message"] = str(exc)
@@ -253,13 +280,19 @@ class DriveSync:
         else:
             url = (UPLOAD if upload else API) + path
         for attempt in range(2):
+            if self.stopped and self.status["running"]:
+                raise asyncio.CancelledError
             if self.service.clock() >= self.credentials.get("expires_at", 0) - 60:
                 await self.token(grant_type="refresh_token", refresh_token=self.credentials["refresh_token"])
+            if self.stopped and self.status["running"]:
+                raise asyncio.CancelledError
             if hasattr(kwargs.get("data"), "seek"):
                 kwargs["data"].seek(0)
             headers = dict(kwargs.get("headers", {}), Authorization="Bearer " + self.credentials["access_token"])
             status, response_headers, data = await blocking(request, method, url, **dict(kwargs, headers=headers))
             response_headers = {key.lower(): value for key, value in response_headers.items()}
+            if status == 308 and method == "PUT" and valid_upload_url(url):
+                return {"_range": response_headers.get("range")}
             if status == 401 and not attempt:
                 self.credentials["expires_at"] = 0
                 continue
@@ -344,37 +377,84 @@ class DriveSync:
         url = session.get("_upload_url", "")
         if not valid_upload_url(url):
             raise DriveError("Google Drive did not provide a valid resumable upload URL.")
-        result = await self.api("PUT", url, data=source, headers={"Content-Length": str(size),
-            "Content-Type": "application/octet-stream", "Content-Range": f"bytes 0-{size - 1}/{size}"})
+        offset = 0
+        while offset < size:
+            chunk = source.read(min(UPLOAD_CHUNK_SIZE, size - offset))
+            if not chunk:
+                raise OSError("Local audio ended before the Drive upload was complete.")
+            end = offset + len(chunk) - 1
+            result = await self.api("PUT", url, data=chunk, headers={"Content-Length": str(len(chunk)),
+                "Content-Type": "application/octet-stream", "Content-Range": f"bytes {offset}-{end}/{size}"})
+            if end + 1 < size and result.get("_range") != f"bytes=0-{end}":
+                raise DriveError("Google Drive did not confirm the uploaded chunk. Retry sync.")
+            offset = end + 1
+            # Give stop requests a cancellation point between bounded transfers.
+            await asyncio.sleep(0)
+        if not size:
+            raise OSError("Empty audio cannot be uploaded to Drive.")
         if result.get("md5Checksum") != checksum:
             raise DriveError("Google Drive did not confirm the uploaded audio checksum. Retry sync.")
         return result
 
     def queue(self):
-        if self.connected and self.credentials.get("auto_sync", True):
+        if self.connected and not self.stopped and self.credentials.get("auto_sync", True):
             self.service.set_setting("drive_pending", True)
 
     def tick(self):
         self.expire_auth()
         now = self.service.now()
-        if (not self.connected or self.exchanging or self.pending_auth or not self.credentials.get("auto_sync", True)
+        if (not self.connected or self.stopped or self.stopping or self.exchanging or self.pending_auth or not self.credentials.get("auto_sync", True)
                 or self.service.clock() < self.service.setting("drive_next_attempt", 0)):
             return
         nightly = 3 <= now.hour < 8 and self.service.setting("drive_last_day") != now.date().isoformat()
         if nightly or self.service.setting("drive_pending", False):
             self.start()
 
-    def start(self):
-        if self.service.busy or self.exchanging or self.pending_auth:
+    def start(self, *, resume=False):
+        if self.service.busy or self.stopping or self.exchanging or self.pending_auth:
             raise RuntimeError("Wait for the current job to finish before syncing Drive.")
         if not self.connected:
             raise ValueError("Connect Google Drive before uploading music.")
+        if self.stopped and not resume:
+            raise RuntimeError("Drive syncing is stopped. Click Resume syncing to upload again.")
         if self.service.clock() < self.service.setting("drive_next_attempt", 0):
             raise RuntimeError("Drive uploads are cooling down after an error. Try again later.")
+        if resume:
+            self.credentials["sync_stopped"] = False
+            self.save()
         self.status.update(running=True, completed=0, total=0, uploaded=0, unchanged=0,
                            failed=0, current_file=None, errors=[], message="Preparing Google Drive sync.")
         self.service.set_setting("drive_pending", True)
-        self.service.task = asyncio.create_task(self.run())
+        self.upload_task = self.service.task = asyncio.create_task(self.run())
+
+    def stop(self):
+        self.auth_epoch += 1
+        self.pending_auth = None
+        self.credentials["sync_stopped"] = True
+        self.save()
+        self.service.set_setting("drive_pending", False)
+        self.service.set_setting("drive_next_attempt", 0)
+        if self.stopping:
+            return
+        if self.upload_task is not None and not self.upload_task.done():
+            task = self.upload_task
+            task.cancel()
+
+            async def finish():
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                finally:
+                    self.status.update(running=False, current_file=None,
+                                       message="Drive syncing stopped. You can disconnect or choose another Google account.")
+                    self.service.set_setting("drive_pending", False)
+                    self.service.set_setting("drive_next_attempt", 0)
+
+            self.stop_task = asyncio.create_task(finish())
+            self.status["message"] = "Stopping Drive uploads; waiting for the current request to finish."
+        else:
+            self.status["message"] = "Drive syncing stopped. You can disconnect or choose another Google account."
 
     async def run(self):
         service, cache, retry_delay = self.service, {}, 300
@@ -441,24 +521,35 @@ class DriveSync:
                 self.save()
             service.set_setting("drive_pending", True)
         except asyncio.CancelledError:
-            service.set_setting("drive_pending", True)
-            self.status["message"] = "Drive sync paused; automatic sync resumes after restart."
+            service.set_setting("drive_pending", not self.stopped)
+            self.status["message"] = ("Drive syncing stopped." if self.stopped else
+                                      "Drive sync paused; automatic sync resumes after restart.")
             raise
         except (OSError, ValueError, KeyError, TypeError):
             self.status.update(failed=max(1, self.status["failed"]), message="Drive sync failed. Check local storage and connection settings.")
             service.set_setting("drive_pending", True)
         finally:
-            service.set_setting("drive_next_attempt", service.clock() + retry_delay if self.status["failed"] else 0)
+            if self.stopped:
+                service.set_setting("drive_pending", False)
+            service.set_setting("drive_next_attempt", service.clock() + retry_delay if self.status["failed"] and not self.stopped else 0)
             self.status.update(running=False, current_file=None)
 
-    async def disconnect(self):
-        if self.status["running"] or self.exchanging:
-            raise RuntimeError("Wait for the current Drive operation to finish before disconnecting.")
+    def clear_account(self):
+        self.auth_epoch += 1
         self.pending_auth = None
         for key in ("access_token", "refresh_token", "expires_at", "username", "account_id", "root_id", "root_account", "folder_url"):
             self.credentials.pop(key, None)
         self.credentials["enabled"] = False
+        self.credentials["sync_stopped"] = True
         self.save()
         self.service.set_setting("drive_pending", False)
         self.service.set_setting("drive_next_attempt", 0)
+        self.service.set_setting("drive_last_sync", None)
+        self.service.set_setting("drive_last_day", None)
+        self.status.update(completed=0, total=0, uploaded=0, unchanged=0, failed=0, errors=[])
+
+    async def disconnect(self):
+        if self.status["running"] or self.stopping or self.exchanging:
+            raise RuntimeError("Stop syncing and wait for the current Drive request before disconnecting.")
+        self.clear_account()
         self.status["message"] = "Google Drive disconnected. Uploaded music stays in Drive."

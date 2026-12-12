@@ -489,6 +489,7 @@ class SyncService:
     @property
     def busy(self):
         return (not self.ready or self._closing
+                or self.drive.stopping
                 or (self._disconnecting is not None and not self._disconnecting.done())
                 or (self.task is not None and not self.task.done()))
 
@@ -1708,6 +1709,8 @@ class SyncService:
                         await task
                     except asyncio.CancelledError:
                         pass
+            if self.drive.stop_task is not None:
+                await self.drive.stop_task
             await self.runner.stop()
             self.db.close()
             os.close(self.music_fd)

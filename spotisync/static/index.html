@@ -7,8 +7,8 @@
     <meta name="darkreader-lock">
     <meta name="theme-color" content="#ffffff">
     <title>SpotiSync | Your music, kept close</title>
-    <link rel="stylesheet" href="/static/style.css?v=wav-flac-output-1">
-    <script src="/static/app.js?v=wav-flac-output-1" defer></script>
+    <link rel="stylesheet" href="/static/style.css?v=drive-stop-1">
+    <script src="/static/app.js?v=drive-stop-1" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#library">Skip to library</a>
@@ -119,6 +119,8 @@
                 <button id="drive-sync-button" class="button button-secondary" type="button" hidden disabled>Sync now</button>
                 <button id="drive-disconnect-button" class="button button-quiet" type="button" hidden>Disconnect</button>
               </div>
+              <button id="drive-stop-button" class="text-link danger-link" type="button" aria-describedby="drive-control-help" hidden disabled>Stop syncing</button>
+              <p id="drive-control-help" class="muted">Stop syncing before disconnecting or changing accounts. Uploads stay stopped until you resume or connect an account.</p>
               <a id="drive-auth-link" class="text-link" target="_blank" rel="noopener noreferrer" hidden>Open Google authorization</a>
               <a id="drive-folder-link" class="text-link" target="_blank" rel="noopener noreferrer" hidden>Open music folder in Drive</a>
               <p id="drive-sync-status" class="feedback" role="status" aria-live="polite"></p>
@@ -126,10 +128,11 @@
               <p id="drive-feedback" class="feedback" role="status" aria-live="polite"></p>
               <details id="drive-error-details" hidden><summary>Drive sync details</summary><ul id="drive-errors" class="error-list"></ul></details>
               <details id="drive-setup">
-                <summary>Connection settings</summary>
+                <summary>Connection settings / first-time setup</summary>
                 <form id="drive-settings-form" class="drive-settings-form">
                   <label class="drive-auto-label" for="drive-auto-sync"><input id="drive-auto-sync" type="checkbox" checked disabled> Sync automatically after music syncs and conversions, and daily at 3 AM</label>
-                  <p class="muted">An existing Google connection can be imported locally. For a new setup, import a Google Desktop OAuth app JSON file or enter its client ID and secret below.</p>
+                  <p class="muted">Connect and change Google accounts directly in SpotiSync. Your browser opens Google's account chooser; rclone is not required. Saved app credentials work with another Google account.</p>
+                  <p class="muted">First-time setup only: create a Google OAuth Desktop app with the Drive API enabled, then import its downloaded JSON below. If the app is in Testing mode, add each Google account as a test user.</p>
                   <label for="drive-client-json">Import Google app JSON</label>
                   <input id="drive-client-json" type="file" accept=".json,application/json" disabled>
                   <label for="drive-client-id">Client ID</label>
@@ -139,7 +142,6 @@
                   <p class="muted">For a Web OAuth app, register this redirect URI: <code id="drive-redirect-uri">http://127.0.0.1:8000/api/drive/callback</code></p>
                   <button id="drive-save-button" class="button button-secondary" type="submit" disabled>Save Drive settings</button>
                 </form>
-                <button id="drive-switch-button" class="button button-quiet" type="button" disabled>Use a different Google account</button>
               </details>
               <p class="muted">Uploads managed playback files only. Credentials, cached originals, and other local files stay on this machine. Removing local songs keeps uploaded copies in Drive.</p>
             </section>

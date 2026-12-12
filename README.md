@@ -140,9 +140,20 @@ still reside in the state volume and would be deleted with it.
 ## Google Drive Sync
 
 The **Google Drive sync** panel under **Daily schedule** uploads verified
-downloaded music into its own `SpotiSync` folder in My Drive. **Connect Drive**
-uses a saved connection or opens Google's account chooser. **Sync now** uploads
+downloaded music into its own `SpotiSync` folder in My Drive. **Connect Google account**
+opens Google's account chooser in your browser. **Sync now** uploads
 manually; **Open music folder in Drive** opens the destination.
+
+The red **Stop syncing** link below the three account buttons stops the active
+upload and disables all queued, automatic, scheduled, and manual uploads until
+you explicitly click **Resume syncing** or connect an account. This choice
+survives restarts. An in-flight Google request may finish; no further upload
+chunks are sent. Once stopping finishes, **Disconnect** removes the saved account,
+and **Change Google account** opens Google's chooser using the saved app
+credentials. Switching clears the previous account before authorization, so
+canceling the chooser cannot restart uploads to that account. Uploaded files stay
+in Drive. Spotify downloads and local conversions can continue while Drive sync
+is stopped.
 
 ### Reuse an existing rclone account
 
@@ -162,11 +173,12 @@ the remote must have its own client ID and secret.
 
 ### Connect a new account
 
-Use **Connection settings → Use a different Google account** to choose a new
-account using the saved app credentials. New installations need a Google OAuth
+Use **Change Google account** in the Drive panel to choose a new
+account using the saved app credentials. Account changes need no rclone commands
+or repeated credential imports. New installations need a Google OAuth
 app first: enable the Drive API in a Google Cloud project, configure its consent
 screen, and create a **Desktop app** OAuth client. Import its downloaded JSON in
-Connection settings, then click **Connect Drive**. For a **Web application**
+Connection settings, then click **Connect Google account**. For a **Web application**
 client, register the exact redirect URI
 `http://127.0.0.1:8000/api/drive/callback`. Use a browser on the SpotiSync computer.
 For apps in Google's Testing mode, add the Google account as a test user; refresh
@@ -196,7 +208,7 @@ settings and save to use manual uploads only.
   remote edits, and duplicate destination names are reported as conflicts.
   Local removals never delete cloud copies; format changes may leave both formats
   in Drive.
-- Resumable uploads stream audio without loading entire songs into memory.
+- Resumable uploads send bounded 1 MiB chunks without loading entire songs into memory.
   Progress and errors appear in the panel. Automatic sync retries failed passes
   after at least five minutes, honoring longer Google rate-limit cooldowns.
   Completed files are skipped on retries and after restart. Google account
