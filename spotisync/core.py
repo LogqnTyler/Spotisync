@@ -305,6 +305,8 @@ class SyncService:
         self._closing = False
         self._closed = False
         self._close_task = None
+        self._download_task = None
+        self._pause_task = None
         self.ready = False
         self.account = {"connected": False, "username": None, "connecting": False,
                         "auth_url": None, "message": None}
@@ -324,6 +326,8 @@ class SyncService:
             self.conversion["message"] = "Offline conversion paused; queued work will resume."
         self.recover_publications()
         self.restore_sync_progress()
+        if self.downloads_paused:
+            self.sync["message"] = "Spotify downloads paused. Resume downloads when ready."
 
         self.drive = DriveSync(self)
 
@@ -487,8 +491,17 @@ class SyncService:
             raise
 
     @property
+    def downloads_paused(self):
+        return self.setting("downloads_paused", False)
+
+    @property
+    def downloads_stopping(self):
+        return self._pause_task is not None and not self._pause_task.done()
+
+    @property
     def busy(self):
         return (not self.ready or self._closing
+                or self.downloads_stopping
                 or self.drive.stopping
                 or (self._disconnecting is not None and not self._disconnecting.done())
                 or (self.task is not None and not self.task.done()))
@@ -957,7 +970,8 @@ class SyncService:
         return {"account": dict(self.account), "settings": {"format": self.setting("format", "ogg"),
                                                            "quality": quality},
                 "schedule": {"time": "03:00", "retry_until": "08:00", "timezone": zone or str(now.tzinfo),
-                             "next_run": next_run.isoformat()}, "sync": dict(self.sync), "items": items,
+                              "next_run": None if self.downloads_paused else next_run.isoformat()},
+                "sync": dict(self.sync, paused=self.downloads_paused, stopping=self.downloads_stopping), "items": items,
                 "conversion": dict(self.conversion, errors=list(self.conversion["errors"]), skips=list(self.conversion["skips"])),
                 "drive": self.drive.snapshot()}
 
@@ -1415,9 +1429,36 @@ class SyncService:
             active.pop(index, None)
             progress()
 
-    def start_job(self, item_id=None, *, nightly=False, existing=None):
+    def pause_downloads(self):
+        self.set_setting("downloads_paused", True)
+        if self.downloads_stopping:
+            return
+        task = self._download_task
+        if task is None or task.done():
+            if not self.conversion["running"]:
+                self.sync["message"] = "Spotify downloads paused. Resume downloads when ready."
+            return
+        task.cancel()
+
+        async def finish():
+            try:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                await self.runner.stop()
+            finally:
+                self.sync.update(running=False, phase=None, current_item=None, current_track=None,
+                                 message="Spotify downloads paused. Resume downloads when ready.")
+
+        self._pause_task = asyncio.create_task(finish())
+        self.sync["message"] = "Stopping Spotify downloads and closing the Zotify worker."
+
+    def start_job(self, item_id=None, *, nightly=False, existing=None, resume=False):
         if self.busy:
             raise RuntimeError("Another job is already running.")
+        if self.downloads_paused and not resume:
+            raise RuntimeError("Spotify downloads are paused. Click Resume downloads to continue.")
         if not self.account["connected"]:
             raise RuntimeError("Connect Spotify before syncing.")
         self.recover_publications()
@@ -1452,8 +1493,10 @@ class SyncService:
         self.begin_sync_progress(job, legacy=bool(existing))
         if nightly:
             self.set_setting("last_nightly", now.date().isoformat())
+        if resume:
+            self.set_setting("downloads_paused", False)
         self.sync.update(running=True, phase=job["phase"], message=None)
-        self.task = asyncio.create_task(self.run_job(job))
+        self._download_task = self.task = asyncio.create_task(self.run_job(job))
 
     def summarize(self, item_id, *, quality=None):
         item = self.item(item_id)
@@ -1540,6 +1583,8 @@ class SyncService:
             self.set_setting("job", None)
             self.sync["message"] = "Sync pass finished. Pending failures remain for the next nightly run."
         except asyncio.CancelledError:
+            if self.downloads_paused:
+                self.sync["message"] = "Spotify downloads paused. Resume downloads when ready."
             raise
         except (OSError, ValueError, sqlite3.Error, RuntimeError):
             self.sync["message"] = "Sync paused: check music folder permissions, free disk space, and managed paths."
@@ -1552,7 +1597,7 @@ class SyncService:
                 except ValueError:
                     pass
             self.sync.update(running=False, phase=None, current_item=None, current_track=None)
-            if not self._closing:
+            if not self._closing and not self.downloads_paused:
                 self.drive.queue()
 
     async def connect(self):
@@ -1613,7 +1658,7 @@ class SyncService:
         if conversion_job:
             self.start_conversion()
             return
-        if self.account["connected"] and in_window(now):
+        if self.account["connected"] and not self.downloads_paused and in_window(now):
             existing = self.setting("job")
             if existing and existing["date"] == now.date().isoformat():
                 self.start_job(existing=existing)
@@ -1711,6 +1756,8 @@ class SyncService:
                         pass
             if self.drive.stop_task is not None:
                 await self.drive.stop_task
+            if self._pause_task is not None:
+                await self._pause_task
             await self.runner.stop()
             self.db.close()
             os.close(self.music_fd)

@@ -1447,6 +1447,31 @@ def third():
         convert.assert_not_called()
         self.assertTrue(stream.closed)
 
+    def test_duration_tolerance_accepts_reported_track_and_rejects_larger_mismatches(self):
+        tagger = MagicMock()
+        tagger.return_value._match_tag_group.return_value = {}
+        for expected_seconds, actual, accepted in (
+            (209, "206.89", True), (209, "212.1", True),
+            (209, "205.8", False), (209, "212.2", False),
+            (600, "592", True), (600, "590", False),
+            (60, "58.5", True), (60, "58.4", False),
+            (209, "nan", False), (209, "0", False),
+        ):
+            track = SimpleNamespace(duration_ms=expected_seconds * 1000, name="Song",
+                                    album=SimpleNamespace(name="Album"), artists=["Artist"])
+            info = {"streams": [{"codec_type": "audio", "codec_name": "vorbis"}],
+                    "format": {"duration": actual, "tags": {"title": "Song", "artist": "Artist", "album": "Album"}}}
+            with (self.subTest(expected=expected_seconds, actual=actual),
+                  patch.object(worker.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(info).encode())) as run):
+                if accepted:
+                    worker._verify_file(self.staging / "test.ogg", "ogg", track, ({}, {}, {}), tagger)
+                    self.assertEqual(run.call_count, 2, "Accepted duration must still pass full decode verification")
+                else:
+                    with self.assertRaises(worker.WorkerFailure) as caught:
+                        worker._verify_file(self.staging / "test.ogg", "ogg", track, ({}, {}, {}), tagger)
+                    self.assertIn("duration verification", caught.exception.message)
+                    self.assertEqual(run.call_count, 1)
+
     def test_verification_rejects_wrong_codec_duration_tags_decode(self):
         track = SimpleNamespace(duration_ms=60000, name="Song", album=SimpleNamespace(name="Album"), artists=["Artist"])
         good = {"streams": [{"codec_type": "audio", "codec_name": "vorbis"}],

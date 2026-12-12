@@ -7,8 +7,8 @@
     <meta name="darkreader-lock">
     <meta name="theme-color" content="#ffffff">
     <title>SpotiSync | Your music, kept close</title>
-    <link rel="stylesheet" href="/static/style.css?v=drive-stop-1">
-    <script src="/static/app.js?v=drive-stop-1" defer></script>
+    <link rel="stylesheet" href="/static/style.css?v=pause-downloads-1">
+    <script src="/static/app.js?v=pause-downloads-1" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#library">Skip to library</a>
@@ -55,7 +55,10 @@
         <section class="library" id="library" aria-labelledby="library-title" tabindex="-1">
           <div class="library-heading">
             <div class="library-title-wrap"><p class="eyebrow">Collection</p><h2 id="library-title">Tracked sources <span id="source-count" class="source-count">0</span></h2></div>
-            <button id="sync-all-button" class="button button-primary" type="button" disabled>Sync all</button>
+            <div class="library-actions">
+              <button id="pause-downloads-button" class="button button-quiet button-danger" type="button" aria-label="Pause Spotify and Zotify downloads" disabled>Pause downloads</button>
+              <button id="sync-all-button" class="button button-primary" type="button" disabled>Sync all</button>
+            </div>
           </div>
           <div id="sync-panel" class="sync-panel" role="status" aria-live="polite" hidden>
             <div class="sync-indicator" aria-hidden="true"></div>

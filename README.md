@@ -101,6 +101,11 @@ still reside in the state volume and would be deleted with it.
 
 ## Sync Behavior
 
+- **Pause downloads** beside **Sync all** stops the active Spotify/Zotify worker
+  and pauses manual and scheduled downloads, including after restart. Completed
+  songs and job progress are kept; an interrupted song is retried from the start.
+  Click **Resume downloads** to continue. Pausing downloads does not disconnect
+  Spotify or pause separate offline conversions and Google Drive transfers.
 - Adding a track, album, or playlist tracks it for later sync; adding is
   not an immediate download. Use manual sync when you want a pass now.
 - Scheduled sync begins at **03:00 host-local time**. Its first pass attempts the
@@ -241,6 +246,8 @@ WAV metadata and artwork are embedded as ID3 tags; display support varies betwee
 playback apps. Selecting Ogg restores a byte-identical copy of the original,
 not an MP3/AAC-to-Ogg transcode. Metadata and embedded cover
 art are preserved and verified along with codec, duration, and full audio decode.
+Duration verification allows a difference of up to 1.5% of Spotify's reported
+duration, with a 1.5-second minimum allowance for short tracks.
 The best Spotify source quality available to the account is requested.
 
 The dropdown applies to **future outputs**. Click **Convert existing songs** beside

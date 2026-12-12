@@ -217,6 +217,150 @@ async def run_pass(service, item_id=None, **kwargs):
     await asyncio.wait_for(service.task, timeout=3)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hour", [3, 12])
+async def test_pause_downloads_preserves_completed_work_and_restart_requires_explicit_resume(service, hour):
+    sync, runner, clock = service
+    clock.value = clock.value.replace(hour=hour)
+    item_id = add_item(sync, runner, 100, track(1), track(2))
+    entered = asyncio.Event()
+
+    async def hold_second_download(call):
+        if call["command"] == "download" and call["uri"] == uri("track", 2):
+            entered.set()
+            await asyncio.Event().wait()
+
+    runner.on_call = hold_second_download
+    sync.start_job()
+    await asyncio.wait_for(entered.wait(), 3)
+    job = sync.setting("job")
+    completed = rows(sync, item_id)[0]
+    sync.pause_downloads()
+    sync.pause_downloads()
+    await asyncio.wait_for(sync._pause_task, 3)
+    assert sync.downloads_paused and not sync.downloads_stopping and not sync.busy
+    assert sync.account["connected"]
+    assert sync.setting("job") == job
+    assert sync.snapshot()["sync"]["completed"] == 1
+    assert sync.snapshot()["schedule"]["next_run"] is None
+    assert rows(sync, item_id)[1]["status"] == "pending"
+    assert digest(sync.path(completed["path"])) == completed["hash"]
+    assert not [path for path in sync.music_dir.rglob(".spotisync-*")
+                if path.is_dir() and path.name != ".spotisync-originals"]
+    with pytest.raises(RuntimeError, match="Resume downloads"):
+        sync.start_job()
+    before = len(runner.calls)
+    await sync.tick()
+    assert len(runner.calls) == before
+    await sync.close()
+    runner.on_call = None
+    restarted = SyncService(sync.state_dir, sync.music_dir, runner=runner,
+                            now=clock.now, clock=clock.time, sleeper=clock.sleep)
+    try:
+        restarted.ready = True
+        restarted.account["connected"] = True
+        assert restarted.snapshot()["sync"]["paused"]
+        assert "paused" in restarted.snapshot()["sync"]["message"]
+        await restarted.tick()
+        assert restarted.task is None
+        restarted.start_job(resume=True)
+        await asyncio.wait_for(restarted.task, 3)
+        assert not restarted.downloads_paused
+        assert restarted.snapshot()["sync"]["completed"] == 2
+        assert [(c["command"], c.get("uri")) for c in runner.calls[before:]] == [
+            ("download", uri("track", 2))]
+        assert all(row["status"] == "downloaded" for row in rows(restarted, item_id))
+    finally:
+        await restarted.close()
+
+
+@pytest.mark.asyncio
+async def test_pause_before_worker_starts_and_failed_resume_keeps_pause(service):
+    sync, runner, clock = service
+    add_item(sync, runner, 100, track(1))
+    sync.start_job()
+    sync.pause_downloads()
+    await sync._pause_task
+    assert not runner.calls and not sync.sync["running"]
+    sync.account["connected"] = False
+    with pytest.raises(RuntimeError, match="Connect Spotify"):
+        sync.start_job(resume=True)
+    assert sync.downloads_paused
+
+
+@pytest.mark.asyncio
+async def test_pause_during_spotify_cooldown_stops_wait_without_clearing_server_limit(service):
+    sync, runner, clock = service
+    add_item(sync, runner, 100, track(1))
+    sync.set_setting("server_cooldown", clock.time() + 300)
+    entered = asyncio.Event()
+
+    async def sleep(seconds):
+        entered.set()
+        await asyncio.Event().wait()
+
+    sync.sleep = sleep
+    sync.start_job()
+    await asyncio.wait_for(entered.wait(), 3)
+    sync.pause_downloads()
+    await sync._pause_task
+    assert not runner.calls
+    assert sync.setting("server_cooldown") == clock.time() + 300
+    assert sync.setting("job") and sync.downloads_paused
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["auth", "conversion", "drive"])
+async def test_pause_downloads_leaves_unrelated_active_jobs_running(service, phase):
+    sync, runner, clock = service
+    task = sync.task = asyncio.create_task(asyncio.sleep(60))
+    sync.conversion["running"] = phase == "conversion"
+    sync.drive.status["running"] = phase == "drive"
+    try:
+        sync.pause_downloads()
+        assert sync.downloads_paused and not task.cancelling()
+        assert runner.stop_count == 0
+        assert sync._pause_task is None
+    finally:
+        sync.conversion["running"] = sync.drive.status["running"] = False
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.asyncio
+async def test_pause_downloads_terminates_actual_local_worker_process(tmp_path, monkeypatch):
+    original_spawn = asyncio.create_subprocess_exec
+    ready = asyncio.Event()
+    processes = []
+
+    async def spawn(*args, **kwargs):
+        script = "import json,time; print(json.dumps({'event':'ready'}),flush=True); time.sleep(60)"
+        process = await original_spawn(sys.executable, "-c", script, **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    sync = SyncService(tmp_path / "state", tmp_path / "music")
+    sync.ready = sync.account["connected"] = True
+    sync.add(uri("playlist", 100))
+
+    async def refresh(*args):
+        await sync.runner.run("metadata", on_event=lambda event: ready.set())
+
+    monkeypatch.setattr(sync, "refresh", refresh)
+    try:
+        sync.start_job()
+        await asyncio.wait_for(ready.wait(), 3)
+        sync.pause_downloads()
+        await asyncio.wait_for(sync._pause_task, 8)
+        assert processes[0].returncode is not None
+        assert sync.runner.process is None and not sync.runner._running
+        assert not sync.sync["running"] and sync.downloads_paused
+    finally:
+        await sync.close()
+
+
 @pytest.mark.parametrize("host", ["i.scdn.co", "mosaic.scdn.co",
                                  "image-cdn-ak.spotifycdn.com", "image-cdn-fa.spotifycdn.com"])
 def test_thumbnail_url_accepts_exact_spotify_image_hosts(host):
@@ -257,7 +401,7 @@ async def test_public_thumbnail_fetch_is_disconnected_metadata_only_and_cached(s
     assert item["name"] == before["items"][0]["name"]
     assert item["status"] == "pending" and item["folder"] is None
     assert sync.snapshot()["items"][0]["thumbnail_url"] == cover
-    assert sync.account == before["account"] and sync.sync == before["sync"]
+    assert sync.account == before["account"] and sync.snapshot()["sync"] == before["sync"]
     assert rows(sync, item_id) == [] and not runner.calls
     assert list(sync.music_dir.iterdir()) == []
     assert sync.setting("auth_valid") is None and sync.setting("job") is None

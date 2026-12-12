@@ -203,7 +203,8 @@
     const account = state?.account;
     const drive = state?.drive;
     const driveRunning = Boolean(drive?.running || drive?.stopping || drive?.connecting) || pending.has("drive-sync");
-    const running = Boolean(state?.sync?.running) || pending.has("convert") || driveRunning;
+    const stoppingDownloads = Boolean(state?.sync?.stopping) || pending.has("pause-downloads");
+    const running = Boolean(state?.sync?.running) || stoppingDownloads || pending.has("convert") || driveRunning;
     const converting = Boolean(state?.conversion?.running);
     const accountBusy = pending.has("connect") || pending.has("disconnect") || Boolean(account?.connecting);
     const settingsBusy = pending.has("format") || pending.has("quality");
@@ -211,7 +212,7 @@
     $("source-uri").disabled = !ready || pending.has("add");
     $("add-button").disabled = !ready || pending.has("add");
     text($("add-button"), pending.has("add") ? "Adding..." : "Add source");
-    $("connect-button").disabled = !ready || accountBusy || converting || pending.has("convert") || driveRunning;
+    $("connect-button").disabled = !ready || accountBusy || converting || stoppingDownloads || pending.has("convert") || driveRunning;
     text($("connect-button"), pending.has("connect") || account?.connecting ? "Connecting..." : account?.connected ? "Reconnect" : "Connect Spotify");
     $("disconnect-button").hidden = !account?.connected;
     $("disconnect-button").disabled = accountBusy || converting || pending.has("convert") || driveRunning;
@@ -219,7 +220,10 @@
     $("empty-connect-button").disabled = !ready || accountBusy || driveRunning;
     text($("empty-connect-button"), accountBusy ? "Connecting..." : "Connect Spotify");
     $("sync-all-button").disabled = !ready || !account?.connected || accountBusy || running || removing || settingsBusy || pending.has("sync") || !state?.items.length;
-    text($("sync-all-button"), pending.has("sync") ? "Starting..." : running ? "Syncing..." : "Sync all");
+    text($("sync-all-button"), pending.has("sync") ? "Starting..." : stoppingDownloads ? "Stopping..." : running ? "Syncing..." : state?.sync?.paused ? "Resume downloads" : "Sync all");
+    $("pause-downloads-button").disabled = !ready || Boolean(state?.sync?.paused) || stoppingDownloads || pending.has("sync");
+    text($("pause-downloads-button"), stoppingDownloads ? "Stopping downloads..." : state?.sync?.paused ? "Downloads paused" : "Pause downloads");
+    $("pause-downloads-button").setAttribute("aria-busy", String(stoppingDownloads));
     $("format-select").disabled = !ready || settingsBusy || converting || pending.has("convert");
     $("quality-select").disabled = !ready || settingsBusy || converting || pending.has("convert");
     $("convert-button").disabled = !ready || running || accountBusy || removing || settingsBusy || pending.has("sync") || !state?.items.some((item) => count(item.downloaded_count) > 0);
@@ -240,7 +244,7 @@
     text($("drive-stop-button"), drive?.stopping || pending.has("drive-stop") ? "Stopping syncing..." : drive?.stopped ? "Syncing stopped" : "Stop syncing");
     $("drive-stop-button").setAttribute("aria-busy", String(Boolean(drive?.stopping || pending.has("drive-stop"))));
     for (const [id, row] of rows) {
-      row.sync.disabled = !account?.connected || accountBusy || running || removing || settingsBusy || pending.has("sync");
+      row.sync.disabled = !account?.connected || Boolean(state?.sync?.paused) || accountBusy || running || removing || settingsBusy || pending.has("sync");
       text(row.sync, pending.has("sync") && pending.has(`sync:${id}`) ? "Starting..." : "Sync");
       row.remove.disabled = running || pending.has("sync") || pending.has(`remove:${id}`);
       text(row.remove, pending.has(`remove:${id}`) ? "Removing..." : "Remove");
@@ -380,14 +384,14 @@
     text($("empty-title"), "Your collection starts here");
     text($("empty-copy"), account.connected ? "Paste a Spotify link above to track your first source. Nothing downloads until you sync." : "Connect your Spotify account, then add a playlist, album, or track. Your library stays on this machine.");
     $("empty-connect-button").hidden = account.connected;
-    $("sync-panel").hidden = !sync.running && !sync.message;
+    $("sync-panel").hidden = !sync.running && !sync.message && !sync.paused && !sync.stopping;
     $("sync-panel").classList.toggle("is-running", Boolean(sync.running));
-    text($("sync-title"), sync.phase === "conversion" ? "Conversion in progress" : sync.running ? `Sync in progress${sync.phase ? ` / ${readable(sync.phase)}` : ""}` : "Sync update");
-    const syncDetail = [sync.current_item, sync.current_track, sync.message].filter(Boolean).join(" / ");
+    text($("sync-title"), sync.phase === "conversion" ? "Conversion in progress" : sync.stopping ? "Stopping downloads..." : sync.paused ? "Spotify downloads paused" : sync.running ? `Sync in progress${sync.phase ? ` / ${readable(sync.phase)}` : ""}` : "Sync update");
+    const syncDetail = [sync.current_item, sync.current_track, sync.message || (sync.paused ? "Scheduled downloads stay paused until you click Resume downloads. Completed songs are kept." : null)].filter(Boolean).join(" / ");
     text($("sync-detail"), syncDetail);
     $("sync-detail").hidden = !syncDetail;
     const converting = sync.phase === "conversion" || state.conversion?.running;
-    const showProgress = !converting && (sync.running || sync.message);
+    const showProgress = !converting && (sync.running || sync.message || (sync.paused && sync.progress_ready));
     $("sync-progress").hidden = !showProgress;
     if (showProgress) {
       text($("sync-counter"), sync.progress_ready ? `${count(sync.completed)} / ${count(sync.total)}` : "Preparing...");
@@ -405,8 +409,8 @@
     if (!pending.has("quality") && document.activeElement !== $("quality-select")) $("quality-select").value = state.settings.quality || "auto";
     text($("schedule-time"), `${timeLabel(schedule.time, "3:00 AM")} local time / retries through ${timeLabel(schedule.retry_until, "8:00 AM")}`);
     text($("schedule-zone"), `${schedule.timezone ? `${schedule.timezone}. ` : ""}Initial pass may continue past the retry cutoff.`);
-    text($("next-run"), schedule.next_run ? `Next run: ${dateLabel(schedule.next_run)}` : "");
-    $("next-run").hidden = !schedule.next_run;
+    text($("next-run"), sync.paused ? "Spotify schedule paused until you resume downloads." : schedule.next_run ? `Next run: ${dateLabel(schedule.next_run)}` : "");
+    $("next-run").hidden = !sync.paused && !schedule.next_run;
     const conversion = state.conversion;
     const showConversion = Boolean(conversion?.running || conversion?.message);
     $("conversion-status").hidden = !showConversion;
@@ -578,11 +582,12 @@
   }
 
   function startSync(itemId) {
-    if (!state?.account.connected || state.account.connecting || state.sync.running || state.drive?.running || pending.has("sync") || pending.has("format") || pending.has("quality") || pending.has("connect") || pending.has("disconnect") || [...pending].some((key) => key.startsWith("remove:"))) return;
+    if (!state?.account.connected || state.account.connecting || state.sync.running || state.sync.stopping || pending.has("pause-downloads") || state.drive?.running || pending.has("sync") || pending.has("format") || pending.has("quality") || pending.has("connect") || pending.has("disconnect") || [...pending].some((key) => key.startsWith("remove:"))) return;
     const perItem = itemId !== undefined;
+    if (perItem && state.sync.paused) return;
     if (perItem) pending.add(`sync:${itemId}`);
     runAction("sync", async () => {
-      await api("/api/sync", "POST", perItem ? { item_id: itemId } : {});
+      await api(state.sync.paused ? "/api/sync/resume" : "/api/sync", "POST", perItem ? { item_id: itemId } : {});
       feedback("action-feedback", "Sync requested. Progress will appear here.");
     }).finally(() => { if (perItem) pending.delete(`sync:${itemId}`); renderControls(); });
   }
@@ -620,6 +625,10 @@
     });
   });
   $("sync-all-button").addEventListener("click", () => startSync());
+  $("pause-downloads-button").addEventListener("click", () => runAction("pause-downloads", async () => {
+    state.sync = await api("/api/sync/pause", "POST", {});
+    feedback("action-feedback", "Spotify downloads paused. Completed songs are kept; scheduled downloads stay paused until you resume.");
+  }));
   $("convert-button").addEventListener("click", () => {
     if (!state || state.sync.running || pending.has("convert") || pending.has("format") || pending.has("quality") || pending.has("sync")) return;
     const target = ({ ogg: "original Ogg", mp3: "MP3", aac: "AAC/M4A", wav: "WAV (16-bit PCM)", flac: "FLAC (16-bit lossless)" })[state.settings.format];

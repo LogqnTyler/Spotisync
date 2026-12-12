@@ -67,7 +67,7 @@ def create_app(*, service=None):
                 origin and origin != f"{request.url.scheme}://{request.headers.get('host')}"
             ):
                 return JSONResponse({"detail": "Cross-origin requests are not allowed."}, status_code=403)
-            if request.url.path in {"/api/items", "/api/sync", "/api/settings", "/api/convert", "/api/drive/settings", "/api/drive/connect", "/api/drive/import", "/api/drive/sync", "/api/drive/stop", "/api/drive/resume", "/api/drive/disconnect"} and request.method != "DELETE":
+            if request.url.path in {"/api/items", "/api/sync", "/api/sync/pause", "/api/sync/resume", "/api/settings", "/api/convert", "/api/drive/settings", "/api/drive/connect", "/api/drive/import", "/api/drive/sync", "/api/drive/stop", "/api/drive/resume", "/api/drive/disconnect"} and request.method != "DELETE":
                 if request.headers.get("content-type", "").split(";", 1)[0] != "application/json":
                     return JSONResponse({"detail": "Use application/json."}, status_code=415)
         response = await call_next(request)
@@ -114,6 +114,17 @@ def create_app(*, service=None):
     @app.post("/api/sync", status_code=202)
     async def sync(value: SyncInput, request: Request):
         request.app.state.service.start_job(value.item_id)
+        return {"status": "queued"}
+
+    @app.post("/api/sync/pause", status_code=202)
+    async def pause_downloads(request: Request):
+        service = request.app.state.service
+        service.pause_downloads()
+        return service.snapshot()["sync"]
+
+    @app.post("/api/sync/resume", status_code=202)
+    async def resume_downloads(request: Request):
+        request.app.state.service.start_job(resume=True)
         return {"status": "queued"}
 
     @app.put("/api/settings")

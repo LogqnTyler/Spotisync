@@ -700,7 +700,8 @@ def _verify_file(path: Path, fmt: str, track, expected: tuple[dict, dict, dict],
         stage = "duration"
         duration = float(info["format"].get("duration", audio[0].get("duration", 0)))
         expected_duration = (track.duration_ms or 0) / 1000
-        tolerance = max(1.5, expected_duration * 0.01)
+        # Spotify metadata and encoded audio can differ slightly in lead/trailing silence.
+        tolerance = max(1.5, expected_duration * 0.015)
         if (not math.isfinite(duration) or expected_duration <= 0 or duration <= 0
                 or abs(duration - expected_duration) > tolerance):
             raise WorkerFailure("error", f"Downloaded audio failed duration verification (seconds: actual={duration:g}, expected={expected_duration:g}, tolerance={tolerance:g}).")

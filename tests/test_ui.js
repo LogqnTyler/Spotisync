@@ -124,6 +124,41 @@ test("sync counter shows preparation instead of fabricated totals", () => {
   assert.equal(h.get("sync-counter-label").textContent, "counting downloads");
 });
 
+test("pause downloads stays available during Zotify work and sends only pause request", async () => {
+  const h = harness();
+  h.state.account.connected = true;
+  h.state.sync = { running: true, phase: "first_pass" };
+  h.ui.renderState();
+  assert.equal(h.get("pause-downloads-button").disabled, false);
+  h.fetch((path) => response(path === "/api/sync/pause"
+    ? { paused: true, stopping: true, running: true } : { ...h.state, sync: { paused: true, stopping: true, running: true } }));
+  h.get("pause-downloads-button").emit("click");
+  assert.equal(h.get("pause-downloads-button").disabled, true);
+  await settle();
+  assert.equal(h.get("sync-all-button").disabled, true);
+  assert.equal(h.get("pause-downloads-button").textContent, "Stopping downloads...");
+  assert.equal(h.get("sync-title").textContent, "Stopping downloads...");
+  assert.deepEqual(h.calls.filter((call) => call.method === "POST").map((call) => call.path), ["/api/sync/pause"]);
+});
+
+test("paused downloads display saved progress and resume without disconnecting", async () => {
+  const h = harness();
+  h.state.account.connected = true;
+  h.state.items = [{ ...item(), errors: [] }];
+  h.state.sync = { paused: true, running: false, progress_ready: true, completed: 4, total: 7 };
+  h.ui.renderState();
+  assert.equal(h.get("sync-all-button").textContent, "Resume downloads");
+  assert.equal(h.get("sync-all-button").disabled, false);
+  assert.equal(h.get("sync-title").textContent, "Spotify downloads paused");
+  assert.equal(h.get("sync-counter").textContent, "4 / 7");
+  assert.equal(h.get("sync-panel").hidden, false);
+  assert.match(h.get("next-run").textContent, /schedule paused/);
+  assert.equal(h.get("source-list").children[0].children[0].children[2].children[0].disabled, true);
+  h.get("sync-all-button").emit("click");
+  await settle();
+  assert.deepEqual(h.calls.filter((call) => call.method === "POST").map((call) => call.path), ["/api/sync/resume"]);
+});
+
 test("sync counter supports zero targets, later discovery, and resumed cohorts", () => {
   const h = harness();
   h.state.sync = { running: true, phase: "retry", progress_ready: true, completed: 0, total: 0 };

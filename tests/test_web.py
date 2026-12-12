@@ -73,6 +73,45 @@ def test_initial_state_health_and_security_headers(web):
     runner.run.assert_not_awaited()
 
 
+def test_pause_downloads_http_contract_stops_worker_and_resume_is_explicit(web):
+    client, service, runner = web
+    service.account["connected"] = True
+    client.post("/api/items", json={"uri": URI})
+
+    async def hold(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    runner.run.side_effect = hold
+    assert client.post("/api/sync", json={}).status_code == 202
+    result = client.post("/api/sync/pause", json={})
+    assert result.status_code == 202 and result.json()["paused"]
+
+    async def wait():
+        await service._pause_task
+
+    client.portal.call(wait)
+    state = client.get("/api/state").json()
+    assert not state["sync"]["running"] and not state["sync"]["stopping"]
+    assert state["account"]["connected"]
+    assert state["schedule"]["next_run"] is None
+    assert client.post("/api/sync", json={}).status_code == 409
+    runner.stop.assert_awaited()
+    runner.run.side_effect = None
+    runner.run.return_value = {"status": "ok", "name": "Playlist", "tracks": [], "complete": True}
+    assert client.post("/api/sync/resume", json={}).status_code == 202
+    await_task(client, service)
+    assert not client.get("/api/state").json()["sync"]["paused"]
+
+
+@pytest.mark.parametrize("path", ["/api/sync/pause", "/api/sync/resume"])
+def test_download_controls_require_same_origin_json(web, path):
+    client, service, runner = web
+    assert client.post(path, json={}, headers={"Origin": "https://evil.test"}).status_code == 403
+    assert client.post(path, content="{}").status_code == 415
+    assert not service.downloads_paused
+    runner.run.assert_not_awaited()
+
+
 def test_thumbnail_endpoint_fetches_public_cover_without_auth_music_or_credentials(web, public_get, monkeypatch):
     client, service, runner = web
     item = client.post("/api/items", json={"uri": URI}).json()
