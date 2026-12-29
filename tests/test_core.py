@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import defaultdict, deque
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -4491,3 +4491,83 @@ async def test_membership_job_migration_preserves_complete_legacy_job_but_not_fa
         assert restarted.sync["progress_from_resume"] and restarted.sync["total_provisional"]
     finally:
         await restarted.close()
+
+
+@pytest.mark.asyncio
+async def test_liked_songs_sync_passes_local_midnight_and_saves_to_liked_folder(service):
+    sync, runner, clock = service
+    zone = ZoneInfo("America/New_York")
+    sync.now = lambda: clock.now().astimezone(zone)
+    item = sync.track_liked(date(2026, 7, 1))
+    assert (item["kind"], item["name"], item["since"]) == ("liked", "Liked Songs", "2026-07-01")
+    runner.metadata[core.LIKED_URI] = {**metadata(track(1)), "name": "Liked Songs", "artist": ""}
+    await run_pass(sync)
+    call = next(call for call in runner.calls if call["command"] == "metadata")
+    assert call["added_since"] == int(datetime(2026, 7, 1, tzinfo=zone).timestamp())
+    assert call["timeout"] == 900
+    assert [path.parent.relative_to(sync.music_dir) for path in visible_oggs(sync)] == [Path("Playlists/Liked Songs")]
+    assert await sync.thumbnail(item["id"]) is None
+
+
+@pytest.mark.asyncio
+async def test_liked_songs_without_date_or_pasted_link_requests_everything(service):
+    sync, runner, _ = service
+    item = sync.add("https://open.spotify.com/collection/tracks")
+    assert item["kind"] == "liked" and item["since"] is None
+    with pytest.raises(ValueError, match="already tracked"):
+        sync.add(core.LIKED_URI)
+    runner.metadata[core.LIKED_URI] = metadata()
+    await run_pass(sync)
+    assert "added_since" not in next(call for call in runner.calls if call["command"] == "metadata")
+
+
+@pytest.mark.asyncio
+async def test_unliked_songs_keep_files_but_drop_pending_downloads(service):
+    sync, runner, clock = service
+    clock.value = clock.value.replace(hour=12)
+    item_id = sync.track_liked(None)["id"]
+    runner.metadata[core.LIKED_URI] = metadata(track(1), track(2))
+    failure = {"status": "error", "message": "failed"}
+    runner.queue("download", uri("track", 2), failure, failure)
+    await run_pass(sync)
+    files = visible_oggs(sync)
+    assert len(files) == 1
+    runner.metadata[core.LIKED_URI] = metadata(complete=False)
+    await run_pass(sync)
+    assert len(rows(sync, item_id)) == 2  # Unproven membership changes nothing.
+    runner.metadata[core.LIKED_URI] = metadata()
+    await run_pass(sync)
+    assert [row["uri"] for row in rows(sync, item_id)] == [uri("track", 1)]
+    assert files[0].exists()
+
+
+@pytest.mark.asyncio
+async def test_changing_liked_date_drops_pending_rows_and_forces_refresh(service):
+    sync, runner, clock = service
+    clock.value = clock.value.replace(hour=12)
+    item_id = sync.track_liked(date(2026, 1, 1))["id"]
+    runner.metadata[core.LIKED_URI] = metadata(track(1), track(2))
+    runner.queue("download", uri("track", 2), {"status": "error", "message": "failed"})
+    await run_pass(sync)
+    item = sync.track_liked(date(2026, 6, 1))
+    assert item["id"] == item_id and item["since"] == "2026-06-01"
+    assert not item["complete"] and item["refreshed_job"] is None
+    assert [row["uri"] for row in rows(sync, item_id)] == [uri("track", 1)]
+    assert len(visible_oggs(sync)) == 1
+    sync.ready = False
+    with pytest.raises(RuntimeError, match="Wait for current job"):
+        sync.track_liked(None)
+    assert sync.item(item_id)["since"] == "2026-06-01"
+
+
+@pytest.mark.asyncio
+async def test_since_column_migrates_existing_database(tmp_path):
+    first = SyncService(tmp_path / "state", tmp_path / "music")
+    first.add(uri("playlist", 1))
+    first.db.execute("ALTER TABLE items DROP COLUMN since")
+    await first.close()
+    second = SyncService(tmp_path / "state", tmp_path / "music")
+    try:
+        assert second.snapshot()["items"][0]["since"] is None
+    finally:
+        await second.close()

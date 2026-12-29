@@ -689,3 +689,17 @@ def test_empty_conversion_reports_snapshotted_quality_without_requiring_spotify(
     assert conversion["quality"] == "high" and conversion["format"] == "aac"
     assert conversion["completed"] == conversion["failed"] == conversion["total"] == 0
     runner.run.assert_not_awaited()
+
+
+def test_liked_songs_http_contract_creates_updates_and_validates(web):
+    client, service, runner = web
+    created = client.put("/api/liked", json={"since": "2026-06-01"})
+    assert created.status_code == 200 and created.json()["since"] == "2026-06-01"
+    updated = client.put("/api/liked", json={"since": None})
+    assert updated.json()["id"] == created.json()["id"] and updated.json()["since"] is None
+    assert len(client.get("/api/state").json()["items"]) == 1
+    for body in ({}, {"since": "June"}, {"since": "2026-02-30"}, {"since": None, "extra": 1}):
+        assert client.put("/api/liked", json=body).status_code == 422
+    assert client.put("/api/liked", content='{"since":null}', headers={"content-type": "text/plain"}).status_code == 415
+    assert client.put("/api/liked", json={"since": None}, headers={"origin": "https://evil.example"}).status_code == 403
+    runner.run.assert_not_awaited()

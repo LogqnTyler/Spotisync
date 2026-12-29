@@ -7,8 +7,8 @@
     <meta name="darkreader-lock">
     <meta name="theme-color" content="#ffffff">
     <title>SpotiSync | Your music, kept close</title>
-    <link rel="stylesheet" href="/static/style.css?v=pause-downloads-1">
-    <script src="/static/app.js?v=pause-downloads-1" defer></script>
+    <link rel="stylesheet" href="/static/style.css?v=liked-songs-1">
+    <script src="/static/app.js?v=liked-songs-1" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#library">Skip to library</a>
@@ -46,6 +46,13 @@
             <p id="add-help" class="form-help">Adding a source only tracks it. Sync when you're ready to download.</p>
             <p id="add-feedback" class="feedback" role="status" aria-live="polite"></p>
           </form>
+          <form id="liked-form" class="liked-form" aria-describedby="liked-help">
+            <label for="liked-since">Liked Songs added on or after</label>
+            <input id="liked-since" name="since" type="date" disabled>
+            <button id="liked-button" class="button button-secondary" type="submit" disabled>Track Liked Songs</button>
+          </form>
+          <p id="liked-help" class="form-help">Leave the date empty to track every liked song. Unliking a song keeps its downloaded file.</p>
+          <p id="liked-feedback" class="feedback" role="status" aria-live="polite"></p>
         </section>
 
         <div id="api-error" class="notice notice-error" role="alert" hidden></div>

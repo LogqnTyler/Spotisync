@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager, nullcontext
 import ctypes
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import errno
 import hashlib
 import json
@@ -30,7 +30,7 @@ from mutagen import MutagenError
 from mutagen.ogg import OggPage
 from mutagen.oggvorbis import OggVorbis
 
-from .worker import normalize_uri, WorkerFailure
+from .worker import LIKED_URI, normalize_uri, WorkerFailure
 from .drive import DriveSync
 from .formats import EXTENSIONS
 
@@ -267,7 +267,7 @@ class SyncService:
             row[1] for row in self.db.execute("PRAGMA table_info(tracks)")}
         # Concrete migrations also cover databases created before native originals existed.
         for table, fields in {
-            "items": {"thumbnail_url": "TEXT", "thumbnail_checked": "REAL NOT NULL DEFAULT 0"},
+            "items": {"since": "TEXT", "thumbnail_url": "TEXT", "thumbnail_checked": "REAL NOT NULL DEFAULT 0"},
             "publications": {"kind": "TEXT NOT NULL DEFAULT 'output'", "source_uri": "TEXT",
                              "old_path": "TEXT", "old_hash": "TEXT", "quality": "TEXT NOT NULL DEFAULT 'auto'",
                              "bitrate": "INTEGER", "source_hash": "TEXT", "source_bitrate": "INTEGER"},
@@ -396,7 +396,7 @@ class SyncService:
 
     async def thumbnail(self, item_id):
         item = self.item(item_id)
-        if not re.fullmatch(r"spotify:(track|album|playlist):([A-Za-z0-9]{22})", item["uri"]):
+        if item["uri"] != LIKED_URI and not re.fullmatch(r"spotify:(track|album|playlist):([A-Za-z0-9]{22})", item["uri"]):
             raise ValueError("Tracked item has an invalid Spotify URI.")
         return await self.media_thumbnail(item["uri"])
 
@@ -409,6 +409,8 @@ class SyncService:
                 return None
             raise ValueError(exc.message) from None
         uri = normalized
+        if uri == LIKED_URI:
+            return None  # Spotify publishes no oEmbed artwork for a private collection.
         kind, ident = uri.split(":")[1:]
         item = self.db.execute("SELECT * FROM items WHERE uri=?", (uri,)).fetchone()
         tracks = list(self.db.execute("SELECT * FROM tracks WHERE uri=?", (uri,))) if kind == "track" else []
@@ -464,20 +466,41 @@ class SyncService:
         except WorkerFailure as exc:
             raise ValueError(exc.message) from None
         kind, ident = uri.split(":")[1:]
+        kind, name = ("liked", "Liked Songs") if uri == LIKED_URI else (kind, f"{kind.title()} {ident}")
         try:
-            result = self.db.execute("INSERT INTO items(uri,kind,name) VALUES (?,?,?)",
-                                     (uri, kind, f"{kind.title()} {ident}"))
+            result = self.db.execute("INSERT INTO items(uri,kind,name) VALUES (?,?,?)", (uri, kind, name))
         except sqlite3.IntegrityError:
             raise ValueError("This media item is already tracked.") from None
         return self.item(result.lastrowid)
 
-    def remove(self, item_id):
-        self.item(item_id)
+    def track_liked(self, since: date | None):
+        """Track Liked Songs, or change the start date of the already tracked collection."""
+        row = self.db.execute("SELECT id FROM items WHERE uri=?", (LIKED_URI,)).fetchone()
+        if row:
+            self.require_unpublished(row["id"], "changing the Liked Songs date")
+        item_id = row["id"] if row else self.add(LIKED_URI)["id"]
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            # Undownloaded rows may predate the new date. The forced refresh restores those still wanted.
+            self.db.execute("DELETE FROM tracks WHERE item_id=? AND status!='downloaded'", (item_id,))
+            self.db.execute("""UPDATE items SET since=?,complete=0,refreshed_job=NULL,next_metadata=0,
+                status='pending' WHERE id=?""", (since.isoformat() if since else None, item_id))
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        return self.item(item_id)
+
+    def require_unpublished(self, item_id, action):
         if self.busy:
-            raise RuntimeError("Wait for current job to finish before removing tracking.")
+            raise RuntimeError(f"Wait for current job to finish before {action}.")
         self.recover_publications()
         if self.db.execute("SELECT 1 FROM publications WHERE item_id=? AND kind='output'", (item_id,)).fetchone():
-            raise RuntimeError("Pending publication needs managed path recovery before removing tracking.")
+            raise RuntimeError(f"Pending publication needs managed path recovery before {action}.")
+
+    def remove(self, item_id):
+        self.item(item_id)
+        self.require_unpublished(item_id, "removing tracking")
         self.db.execute("BEGIN IMMEDIATE")
         try:
             job = self.setting("job")
@@ -653,14 +676,14 @@ class SyncService:
             with self.directory(item["folder"], create=True):
                 pass
             return item["folder"]
-        category = {"playlist": "Playlists", "album": "Albums", "track": "Songs"}[item["kind"]]
+        category = {"playlist": "Playlists", "liked": "Playlists", "album": "Albums", "track": "Songs"}[item["kind"]]
         title = metadata.get("name") or item["name"]
-        if item["kind"] != "playlist" and metadata.get("artist"):
+        if item["kind"] not in {"playlist", "liked"} and metadata.get("artist"):
             title = metadata["artist"] + " - " + title
         with self.directory(category, create=True) as parent:
             suffix = 0
             while True:
-                tail = f" [{item['uri'].split(':')[-1]}]" + (f" - {suffix}" if suffix else "")
+                tail = ("" if item["kind"] == "liked" else f" [{item['uri'].split(':')[-1]}]") + (f" - {suffix}" if suffix else "")
                 name = safe_name(title, min(110, 255 - len(tail.encode("utf-8")))) + tail
                 try:
                     os.mkdir(name, mode=0o755, dir_fd=parent)
@@ -891,6 +914,10 @@ class SyncService:
                 self.db.execute("DELETE FROM tracks WHERE item_id=? AND key=?", (item_id, key))
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            if metadata.get("complete") and item["kind"] == "liked":
+                # Unliked songs stop downloading, but saved files and their records are kept.
+                self.db.executemany("DELETE FROM tracks WHERE item_id=? AND key=? AND status!='downloaded'",
+                                    [(item_id, key) for key in old.keys() - unique.keys()])
             for key, (position, track) in unique.items():
                 previous = old.get(key)
                 status, message = "pending", None
@@ -1009,7 +1036,14 @@ class SyncService:
     async def refresh(self, item_id, job_id, *, retry_job=None):
         item = self.item(item_id)
         self.sync.update(current_item=item["name"], current_track=None)
-        result = await self.worker_call("metadata", uri=item["uri"], retry_job=retry_job)
+        options = {}
+        if item["kind"] == "liked":
+            options["timeout"] = 900  # Liked Songs can hold thousands of tracks.
+            if item["since"]:
+                # The chosen day starts at midnight on this computer's clock.
+                start = datetime.combine(date.fromisoformat(item["since"]), datetime.min.time(), self.now().tzinfo)
+                options["added_since"] = int(start.timestamp())
+        result = await self.worker_call("metadata", uri=item["uri"], retry_job=retry_job, **options)
         if result is None:
             return True
         if result.get("status") == "ok":

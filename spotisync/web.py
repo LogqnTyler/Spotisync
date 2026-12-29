@@ -1,6 +1,7 @@
 """Local-only HTTP surface. No credentials are returned through the API."""
 
 from contextlib import asynccontextmanager
+from datetime import date
 import os
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -15,6 +16,11 @@ from .formats import EXTENSIONS
 
 class MediaInput(BaseModel):
     uri: str = Field(min_length=1, max_length=2048)
+
+
+class LikedInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    since: date | None
 
 
 class SyncInput(BaseModel):
@@ -67,7 +73,7 @@ def create_app(*, service=None):
                 origin and origin != f"{request.url.scheme}://{request.headers.get('host')}"
             ):
                 return JSONResponse({"detail": "Cross-origin requests are not allowed."}, status_code=403)
-            if request.url.path in {"/api/items", "/api/sync", "/api/sync/pause", "/api/sync/resume", "/api/settings", "/api/convert", "/api/drive/settings", "/api/drive/connect", "/api/drive/import", "/api/drive/sync", "/api/drive/stop", "/api/drive/resume", "/api/drive/disconnect"} and request.method != "DELETE":
+            if request.url.path in {"/api/items", "/api/liked", "/api/sync", "/api/sync/pause", "/api/sync/resume", "/api/settings", "/api/convert", "/api/drive/settings", "/api/drive/connect", "/api/drive/import", "/api/drive/sync", "/api/drive/stop", "/api/drive/resume", "/api/drive/disconnect"} and request.method != "DELETE":
                 if request.headers.get("content-type", "").split(";", 1)[0] != "application/json":
                     return JSONResponse({"detail": "Use application/json."}, status_code=415)
         response = await call_next(request)
@@ -97,6 +103,10 @@ def create_app(*, service=None):
     @app.post("/api/items", status_code=201)
     async def add(value: MediaInput, request: Request):
         return request.app.state.service.add(value.uri)
+
+    @app.put("/api/liked")
+    async def liked(value: LikedInput, request: Request):
+        return request.app.state.service.track_liked(value.since)
 
     @app.get("/api/items/{item_id}/thumbnail")
     async def thumbnail(item_id: int, request: Request):

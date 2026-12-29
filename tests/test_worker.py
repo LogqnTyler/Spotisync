@@ -121,6 +121,78 @@ class WorkerTest(unittest.TestCase):
         self.assertTrue(result["tracks"][3]["id"].startswith("spotify:unresolved:"))
         self.assertEqual(result, worker.metadata_result(self.session, "spotify:playlist:" + TRACK_ID))
 
+    def liked_pages(self, *pages, status=200):
+        _, response = worker._collection_messages()
+        self.session.username.return_value = "user"
+        self.session.api().send.side_effect = [SimpleNamespace(status_code=status, content=response(
+            items=[dict(uri=uri, added_at=added, is_removed=removed) for uri, added, removed in items],
+            next_page_token=token).SerializeToString()) for items, token in pages]
+        self.session.api().get_metadata_4_multiple.side_effect = lambda ids: [self.track] * len(ids)
+
+    def test_collection_messages_match_spotify_wire_format(self):
+        request, response = worker._collection_messages()
+        self.assertEqual(request(username="u", set="collection", pagination_token="t", limit=5).SerializeToString(),
+                         b"\x0a\x01u\x12\x0acollection\x1a\x01t\x20\x05")
+        page = response.FromString(b"\x0a\x07\x0a\x01a\x10\x07\x18\x01\x12\x01n")
+        self.assertEqual((page.items[0].uri, page.items[0].added_at, page.items[0].is_removed, page.next_page_token),
+                         ("a", 7, True, "n"))
+
+    def test_liked_songs_page_filter_by_date_and_batch_metadata(self):
+        uris = ["spotify:track:" + str(number).zfill(22) for number in range(1, 6)]
+        local = "spotify:local:Artist:Album:Local%20Song:3"
+        self.liked_pages(([(uris[0], 99, False), (uris[1], 100, False), ("spotify:album:" + ALBUM_ID, 300, False)], "next"),
+                         ([(uris[2], 200, False), (uris[3], 300, True), (local, 150, False)], ""))
+        result = worker.metadata_result(self.session, worker.LIKED_URI, 100)
+        self.assertEqual([track["uri"] for track in result["tracks"]], [uris[2], local, uris[1]])
+        self.assertTrue(result["complete"])
+        self.assertEqual((result["status"], result["kind"], result["name"], result["artist"]),
+                         ("ok", "liked", "Liked Songs", ""))
+        self.assertIsNone(result["thumbnail_url"])
+        self.assertEqual(result["tracks"][0]["name"], "Song")
+        request, _ = worker._collection_messages()
+        sent = [request.FromString(call.args[3]) for call in self.session.api().send.call_args_list]
+        self.assertEqual([message.pagination_token for message in sent], ["", "next"])
+        self.assertEqual({(message.username, message.set) for message in sent}, {("user", "collection")})
+        self.session.api().get_metadata_4_multiple.assert_called_once()
+        self.session.api().get_metadata_4_track.assert_not_called()
+
+    def test_liked_songs_without_date_include_everything_in_bounded_batches(self):
+        uris = ["spotify:track:" + str(number).zfill(22) for number in range(worker.METADATA_BATCH_SIZE + 1)]
+        self.liked_pages(([(uri, 1, False) for uri in uris], ""))
+        result = worker.metadata_result(self.session, worker.LIKED_URI)
+        self.assertEqual(len(result["tracks"]), len(uris))
+        self.assertEqual([len(call.args[0]) for call in self.session.api().get_metadata_4_multiple.call_args_list],
+                         [worker.METADATA_BATCH_SIZE, 1])
+
+    def test_liked_songs_page_failures_never_return_partial_membership(self):
+        self.liked_pages(([(URI, 1, False)], "again"), ([(URI, 1, False)], "again"))
+        with self.assertRaisesRegex(worker.WorkerFailure, "inconsistent"):
+            worker.metadata_result(self.session, worker.LIKED_URI)
+        self.liked_pages(([(URI, 1, False)], ""), status=500)
+        with self.assertRaisesRegex(worker.WorkerFailure, "HTTP 500"):
+            worker.metadata_result(self.session, worker.LIKED_URI)
+
+    def test_liked_songs_batch_failure_keeps_members_but_rate_limit_propagates(self):
+        self.liked_pages(([(URI, 1, False)], ""))
+        self.session.api().get_metadata_4_multiple.side_effect = RuntimeError("token secret")
+        result = worker.metadata_result(self.session, worker.LIKED_URI)
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["tracks"][0]["uri"], URI)
+        self.assertNotIn("secret", json.dumps(result))
+        self.liked_pages(([(URI, 1, False)], ""))
+        self.session.api().get_metadata_4_multiple.side_effect = worker.WorkerFailure("blocked", "limited")
+        with self.assertRaises(worker.WorkerFailure):
+            worker.metadata_result(self.session, worker.LIKED_URI)
+
+    def test_liked_uri_and_added_since_validation(self):
+        self.assertEqual(worker.normalize_uri("https://open.spotify.com/collection/tracks"), worker.LIKED_URI)
+        with self.assertRaises(worker.WorkerFailure):
+            worker.normalize_uri(worker.LIKED_URI, track_only=True)
+        for value in ("2026-01-01", True, 1.5):
+            with self.subTest(value=value), self.assertRaisesRegex(worker.WorkerFailure, "added_since"):
+                worker.execute({"command": "metadata", "uri": worker.LIKED_URI, "added_since": value,
+                                "state_dir": str(self.state), "music_dir": str(self.music)}, lambda event: None)
+
     def test_playlist_complete_requires_all_evidence(self):
         for change in (lambda p: setattr(p.contents, "pos", 1),
                        lambda p: setattr(p.contents, "truncated", True),

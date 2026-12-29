@@ -108,6 +108,12 @@ still reside in the state volume and would be deleted with it.
   Spotify or pause separate offline conversions and Google Drive transfers.
 - Adding a track, album, or playlist tracks it for later sync; adding is
   not an immediate download. Use manual sync when you want a pass now.
+- **Track Liked Songs** adds your Spotify Liked Songs as a source, saved under
+  `Playlists/Liked Songs`. Set a date to include only songs liked on or after that
+  day (host-local midnight); leave it empty for all of them. Songs you like later
+  are picked up on each sync. **Update date** changes the start day: an earlier date
+  adds older likes, a later one stops pending older downloads. Unliking a song or
+  moving the date never deletes downloaded files. Saved albums are not included.
 - Scheduled sync begins at **03:00 host-local time**. Its first pass attempts the
   whole tracked list, even if completing that pass takes it past **08:00**.
 - Initial playlist metadata is prepared before downloading. The progress banner

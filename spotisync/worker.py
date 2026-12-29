@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import contextlib
 from concurrent.futures import TimeoutError as FutureTimeout
+import functools
 import hashlib
 import io
 import json
@@ -40,6 +41,11 @@ AUTH_CONNECTION_TIMEOUT = 5.0
 AP_CONNECTION_TIMEOUT = 10.0
 AP_CONNECTION_BUDGET = 30.0
 
+LIKED_URI = "spotify:collection:tracks"
+COLLECTION_TYPE = "application/vnd.collection-v2.spotify.proto"
+COLLECTION_PAGE_SIZE = 300
+METADATA_BATCH_SIZE = 100
+
 
 class WorkerFailure(Exception):
     def __init__(self, status: str, message: str, retry_after: float | None = None):
@@ -66,6 +72,8 @@ def normalize_uri(value: object, *, track_only: bool = False) -> str:
         path = parsed.path.strip("/")
         path = re.sub(r"^intl-[a-z]{2}/", "", path)
         value = "spotify:" + path.replace("/", ":")
+    if value == LIKED_URI and not track_only:
+        return value
     match = re.fullmatch(r"spotify:(track|album|playlist):([A-Za-z0-9]{22})", value)
     if not match or (track_only and match[1] != "track"):
         raise WorkerFailure("error", "Expected a Spotify track URI." if track_only else
@@ -528,6 +536,79 @@ def _raw(session, kind: str, uri: str):
     return api.get_playlist(ident) if kind == "playlist" else getattr(api, f"get_metadata_4_{kind}")(ident)
 
 
+@functools.cache
+def _collection_messages():
+    """Build collection2v2 messages, which the pinned librespot does not ship."""
+    from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+
+    field = descriptor_pb2.FieldDescriptorProto
+    package = "spotify.collection.proto.v2"
+    file = descriptor_pb2.FileDescriptorProto(name="spotisync/collection2v2.proto", package=package, syntax="proto3")
+    for name, fields in {
+        "PageRequest": (("username", field.TYPE_STRING), ("set", field.TYPE_STRING),
+                        ("pagination_token", field.TYPE_STRING), ("limit", field.TYPE_INT32)),
+        "CollectionItem": (("uri", field.TYPE_STRING), ("added_at", field.TYPE_INT32),
+                           ("is_removed", field.TYPE_BOOL)),
+        "PageResponse": (("items", field.TYPE_MESSAGE), ("next_page_token", field.TYPE_STRING),
+                         ("sync_token", field.TYPE_STRING)),
+    }.items():
+        message = file.message_type.add(name=name)
+        for number, (key, kind) in enumerate(fields, 1):
+            entry = message.field.add(name=key, number=number, type=kind, label=field.LABEL_OPTIONAL)
+            if kind == field.TYPE_MESSAGE:
+                entry.label, entry.type_name = field.LABEL_REPEATED, f".{package}.CollectionItem"
+    pool = descriptor_pool.DescriptorPool()
+    pool.Add(file)
+    factory = message_factory.MessageFactory(pool)
+    return tuple(factory.GetPrototype(pool.FindMessageTypeByName(f"{package}.{name}"))
+                 for name in ("PageRequest", "PageResponse"))
+
+
+def _liked_members(session, added_since: int | None) -> list[str]:
+    """Return liked song URIs, newest first. Any page failure fails the whole snapshot."""
+    request_type, response_type = _collection_messages()
+    liked = {}
+    token, seen = "", set()
+    while True:
+        body = request_type(username=session.username(), set="collection", pagination_token=token,
+                            limit=COLLECTION_PAGE_SIZE).SerializeToString()
+        response = session.api().send("POST", "/collection/v2/paging",
+                                      {"Content-Type": COLLECTION_TYPE, "Accept": COLLECTION_TYPE}, body)
+        if response.status_code != 200:
+            raise WorkerFailure("error", f"Spotify Liked Songs request failed (HTTP {response.status_code}); retry later.")
+        page = response_type.FromString(response.content)
+        for item in page.items:
+            # This set also holds saved albums. Skip those and removal tombstones.
+            if (item.is_removed or not item.uri.startswith(("spotify:track:", "spotify:local:"))
+                    or (added_since is not None and item.added_at < added_since)):
+                continue
+            liked[item.uri] = item.added_at
+        token = page.next_page_token
+        if not token:
+            return sorted(liked, key=liked.get, reverse=True)
+        if token in seen:
+            raise WorkerFailure("error", "Spotify returned inconsistent Liked Songs pages; retry later.")
+        seen.add(token)
+
+
+def _track_batch(session, uris: list[str]) -> dict:
+    """Fetch many tracks in few requests; None marks tracks that could not be resolved."""
+    from librespot.metadata import TrackId
+
+    tracks = {}
+    for start in range(0, len(uris), METADATA_BATCH_SIZE):
+        batch = uris[start:start + METADATA_BATCH_SIZE]
+        try:
+            protos = session.api().get_metadata_4_multiple(
+                [TrackId.from_base62(uri.rsplit(":", 1)[1]) for uri in batch])
+        except WorkerFailure:
+            raise
+        except Exception:
+            protos = [None] * len(batch)
+        tracks.update(zip(batch, protos))
+    return tracks
+
+
 def _gid_uri(proto, kind: str = "track") -> str | None:
     from librespot.metadata import Id
 
@@ -601,12 +682,23 @@ def _track_row(uri: str, proto=None, session=None) -> dict:
     return row
 
 
-def metadata_result(session, uri: str) -> dict:
-    kind = uri.split(":")[1]
-    raw = _raw(session, kind, uri)
-    revision = _revision(raw)
-    complete = raw.IsInitialized()
-    if kind == "playlist":
+def metadata_result(session, uri: str, added_since: int | None = None) -> dict:
+    kind = "liked" if uri == LIKED_URI else uri.split(":")[1]
+    cache = {}
+    raw = None
+    if kind != "liked":
+        raw = _raw(session, kind, uri)
+        revision = _revision(raw)
+        complete = raw.IsInitialized()
+    if kind == "liked":
+        uris = _liked_members(session, added_since)
+        members = [(member, None) for member in uris]
+        cache = _track_batch(session, [member for member in uris
+                                       if re.fullmatch(r"spotify:track:[A-Za-z0-9]{22}", member)])
+        revision = hashlib.sha256("\n".join(uris).encode()).hexdigest()
+        complete = True  # Every page was read; failures raise instead of truncating.
+        name, artist = "Liked Songs", ""
+    elif kind == "playlist":
         # Presence checks matter: protobuf default zero/false is not evidence.
         contents = raw.contents
         complete = bool(complete and raw.HasField("contents") and contents.HasField("pos")
@@ -631,7 +723,6 @@ def metadata_result(session, uri: str) -> dict:
         name, artist = raw.name, ", ".join(a.name for a in raw.artist)
     tracks = []
     missing = False
-    cache = {}
     for member_uri, member in members:
         identity_known = bool(re.fullmatch(r"spotify:(track|episode):[A-Za-z0-9]{22}", member_uri)
                               or re.fullmatch(r"spotify:local:[^:]*:[^:]*:[^:]*:[0-9]+", member_uri))
@@ -1170,6 +1261,9 @@ def execute(command: dict, emit) -> dict:
     uri = normalize_uri(command.get("uri"), track_only=action == "download") if action in {"metadata", "download"} else None
     if action == "convert" and "uri" in command:
         uri = normalize_uri(command["uri"], track_only=True)
+    added_since = command.get("added_since") if uri == LIKED_URI else None
+    if added_since is not None and type(added_since) is not int:
+        raise WorkerFailure("error", "added_since must be an integer Unix timestamp.")
     fmt = command.get("format", "ogg")
     if action in {"download", "convert"} and fmt not in EXTENSIONS:
         raise WorkerFailure("error", "format must be ogg, mp3, aac, wav, or flac.")
@@ -1213,7 +1307,7 @@ def execute(command: dict, emit) -> dict:
             if action in {"auth", "probe"}:
                 return {"status": "ok", "username": session.credentials()["username"]}
             if action == "metadata":
-                return metadata_result(session, uri)
+                return metadata_result(session, uri, added_since)
             return download_result(session, api, uri, root, fmt, quality)
         finally:
             if session is not None:

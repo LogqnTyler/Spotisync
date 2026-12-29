@@ -19,6 +19,7 @@
   let pollTimer = null;
   let authAttempt = null;
   let conversionErrorSignature = null;
+  let likedSinceShown = null;
   let driveSettingsSignature = null;
   let driveErrorSignature = null;
   let driveAuthAttempt = null;
@@ -212,6 +213,10 @@
     $("source-uri").disabled = !ready || pending.has("add");
     $("add-button").disabled = !ready || pending.has("add");
     text($("add-button"), pending.has("add") ? "Adding..." : "Add source");
+    const liked = state?.items.find((item) => item.kind === "liked");
+    $("liked-since").disabled = !ready || pending.has("liked");
+    $("liked-button").disabled = !ready || pending.has("liked") || pending.has("sync") || Boolean(liked && running);
+    text($("liked-button"), pending.has("liked") ? "Saving..." : liked ? "Update date" : "Track Liked Songs");
     $("connect-button").disabled = !ready || accountBusy || converting || stoppingDownloads || pending.has("convert") || driveRunning;
     text($("connect-button"), pending.has("connect") || account?.connecting ? "Connecting..." : account?.connected ? "Reconnect" : "Connect Spotify");
     $("disconnect-button").hidden = !account?.connected;
@@ -304,11 +309,13 @@
 
   function updateRow(row, item) {
     row.item = item;
-    row.root.dataset.kind = ["playlist", "album", "track"].includes(item.kind) ? item.kind : "source";
-    text(row.art.fallback, ({ playlist: "PL", album: "AL", track: "TR" })[item.kind] || "SP");
+    row.root.dataset.kind = ["playlist", "album", "track", "liked"].includes(item.kind) ? item.kind : "source";
+    text(row.art.fallback, ({ playlist: "PL", album: "AL", track: "TR", liked: "LS" })[item.kind] || "SP");
     updateArtwork(row.art, item.uri, item.thumbnail_url);
     text(row.name, item.name || "Untitled source");
-    text(row.subtitle, [readable(item.kind || "Source"), item.artist].filter(Boolean).join(" / "));
+    text(row.subtitle, (item.kind === "liked"
+      ? ["Your library", item.since ? `Added on or after ${item.since}` : "All songs"]
+      : [readable(item.kind || "Source"), item.artist]).filter(Boolean).join(" / "));
     const status = String(item.status || "pending").toLowerCase();
     text(row.status, `${readable(item.status)}${item.incomplete ? " / incomplete" : ""}${count(item.pending_quality_count) ? " / quality update pending" : ""}`);
     row.status.dataset.tone = ["failed", "error"].includes(status) ? "error"
@@ -362,6 +369,12 @@
       feedback("action-feedback", account.message || "Spotify connection ended. Try connecting again.", true);
     }
     text($("source-count"), items.length);
+    // Show the saved date once per change, so polling never overwrites an edit in progress.
+    const likedSince = items.find((item) => item.kind === "liked")?.since || "";
+    if (likedSince !== likedSinceShown && !pending.has("liked")) {
+      if (likedSinceShown !== null || likedSince) $("liked-since").value = likedSince;
+      likedSinceShown = likedSince;
+    }
     const liveIds = new Set(items.map((item) => item.id));
     for (const [id, row] of rows) {
       if (!liveIds.has(id)) {
@@ -612,6 +625,15 @@
       input.value = "";
       feedback("add-feedback", "Source tracked. Adding it does not start a download.");
     }, "add-feedback").finally(() => { if (document.activeElement === document.body) input.focus(); });
+  });
+  $("liked-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!state || pending.has("liked")) return;
+    const since = $("liked-since").value || null;
+    runAction("liked", async () => {
+      await api("/api/liked", "PUT", { since });
+      feedback("liked-feedback", `Tracking ${since ? `songs liked on or after ${since}` : "all Liked Songs"}. Sync when you're ready to download.`);
+    }, "liked-feedback");
   });
   $("connect-button").addEventListener("click", connectAccount);
   $("empty-connect-button").addEventListener("click", connectAccount);

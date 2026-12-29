@@ -573,3 +573,30 @@ test("artwork accepts exactly the HTTPS Spotify CDN hosts allowed by CSP", () =>
   }
   assert.equal(h.calls.length, 0);
 });
+
+test("liked songs form sends its date and polling keeps an unsaved edit", async () => {
+  const h = harness();
+  h.ui.renderState();
+  assert.equal(h.get("liked-button").textContent, "Track Liked Songs");
+  h.get("liked-since").value = "2026-06-01";
+  h.ui.renderState();
+  assert.equal(h.get("liked-since").value, "2026-06-01");
+  h.get("liked-form").emit("submit");
+  await settle();
+  const call = h.calls.find((entry) => entry.path === "/api/liked");
+  assert.equal(call.method, "PUT");
+  assert.deepEqual(JSON.parse(call.body), { since: "2026-06-01" });
+});
+
+test("tracked liked songs show their saved date and lock changes during sync", () => {
+  const h = harness();
+  h.state.items = [{ ...item(), uri: "spotify:collection:tracks", kind: "liked", name: "Liked Songs", since: "2026-06-01", errors: [] }];
+  h.ui.renderState();
+  assert.equal(h.get("liked-since").value, "2026-06-01");
+  assert.equal(h.get("liked-button").textContent, "Update date");
+  assert.equal(h.get("liked-button").disabled, false);
+  assert.equal(thumbnailCalls(h, "spotify:collection:tracks").length, 0);
+  h.state.sync = { running: true, phase: "first_pass" };
+  h.ui.renderState();
+  assert.equal(h.get("liked-button").disabled, true);
+});
